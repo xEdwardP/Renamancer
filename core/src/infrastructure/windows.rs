@@ -1,6 +1,7 @@
-use super::selection::inspect_ancestors;
+use super::selection::{inspect_ancestors, is_local};
 use crate::application::{
     FileEntry,
+    apply::{Identity, Location, Observation, WriteFolder},
     folder::{
         AMBIGUOUS_ALIAS, Folder, FolderAction, Inventory, Lookup, Occupancy, OriginFailure,
         Profile, ReadFailure, UNSUPPORTED_PROFILE, UNVERIFIED_PROFILE,
@@ -15,9 +16,9 @@ use std::{
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
-        io::{AsRawHandle, RawHandle},
+        io::{AsRawHandle, FromRawHandle, RawHandle},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     ptr,
 };
 
@@ -32,13 +33,12 @@ const FILE_CASE_SENSITIVE_INFO: i32 = 23;
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 const CSTR_EQUAL: i32 = 2;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Identity {
-    volume: u64,
-    file: [u8; 16],
-}
+const FILE_DELETE: u32 = 0x1_0000;
+const FILE_SYNCHRONIZE: u32 = 0x10_0000;
+const FILE_SHARE_READ_WRITE: u32 = 3;
+const FILE_NAME_INFO: i32 = 2;
+const FILE_STANDARD_INFO: i32 = 1;
+const FILE_RENAME_INFORMATION: i32 = 10;
 
 #[repr(C)]
 #[derive(Default)]
@@ -71,6 +71,78 @@ struct FindData {
     reserved: [u32; 2],
     long_name: [u16; 260],
     short_name: [u16; 14],
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root: RawHandle,
+    name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *mut c_void,
+    security_quality: *mut c_void,
+}
+
+#[repr(C)]
+struct IoStatus {
+    status: usize,
+    information: usize,
+}
+
+#[repr(C)]
+struct RenameInfo {
+    replace: u32,
+    directory: RawHandle,
+    length: u32,
+    name: [u16; 256],
+}
+
+#[repr(C)]
+struct HandleName {
+    length: u32,
+    name: [u16; 32768],
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct StandardInfo {
+    allocation_size: i64,
+    end_of_file: i64,
+    number_of_links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtCreateFile(
+        handle: *mut RawHandle,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        status: *mut IoStatus,
+        allocation: *const i64,
+        file_attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        ea: *const c_void,
+        ea_len: u32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtSetInformationFile(
+        handle: RawHandle,
+        status: *mut IoStatus,
+        input: *const c_void,
+        length: u32,
+        class: i32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -108,6 +180,310 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+struct GuardedFolder {
+    directories: Vec<File>,
+}
+
+pub struct NativeBatch {
+    guards: GuardedFolder,
+    directory: PathBuf,
+    budget: usize,
+}
+
+impl NativeBatch {
+    pub fn reopen(location: &Location) -> io::Result<Self> {
+        use std::os::windows::ffi::OsStringExt;
+        let directory = PathBuf::from(OsString::from_wide(&location.path));
+        let guards = GuardedFolder::open(&directory, location.identity)?;
+        let budget = query_profile(guards.handle(), &directory)
+            .and_then(|profile| profile.budget())
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            guards,
+            directory,
+            budget,
+        })
+    }
+}
+
+impl WriteFolder for NativeBatch {
+    type Protection = Vec<File>;
+
+    fn budget(&self) -> usize {
+        self.budget
+    }
+
+    fn observe(&self, name: &str) -> io::Result<Option<Observation>> {
+        single_component(OsStr::new(name))?;
+        let Some(found) = find(&self.directory.join(name))? else {
+            return Ok(None);
+        };
+        let recorded = String::from_utf16(wide_name(&found.long_name)).map_err(io::Error::other)?;
+        let actual = if found.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            open_guarded(
+                Some(self.guards.handle()),
+                OsStr::new(&recorded),
+                true,
+                false,
+            )?
+        } else {
+            self.guards.entry(&recorded, false)?
+        };
+        let mut info = StandardInfo::default();
+        // SAFETY: The output is writable and uses the layout of FILE_STANDARD_INFO.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                actual.as_raw_handle(),
+                FILE_STANDARD_INFO,
+                (&raw mut info).cast(),
+                size_of::<StandardInfo>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Observation {
+            name: recorded,
+            identity: identity_of(&actual)?,
+            links: Some(info.number_of_links),
+        }))
+    }
+
+    fn move_entry(&self, from: &str, to: &str, identity: Identity) -> io::Result<()> {
+        if to.encode_utf16().count() > self.budget {
+            return Err(io::Error::other("La ruta supera el límite de Windows."));
+        }
+        let source = self.guards.entry(from, true)?;
+        if identity_of(&source)? != identity {
+            return Err(changed_entry());
+        }
+        self.guards.rename(&source, to)
+    }
+
+    fn protect(&self, expected: &[Observation]) -> io::Result<Self::Protection> {
+        expected
+            .iter()
+            .map(|entry| {
+                let handle = self.guards.entry(&entry.name, false)?;
+                if identity_of(&handle)? != entry.identity {
+                    return Err(changed_entry());
+                }
+                Ok(handle)
+            })
+            .collect()
+    }
+}
+
+impl GuardedFolder {
+    fn open(path: &Path, expected: Identity) -> io::Result<Self> {
+        if !is_local(path) {
+            return Err(io::Error::other(UNSUPPORTED_PROFILE));
+        }
+        let mut parts = path.components();
+        let Some(Component::Prefix(prefix)) = parts.next() else {
+            return Err(changed_entry());
+        };
+        let drive = match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+            _ => return Err(changed_entry()),
+        };
+        if parts.next() != Some(Component::RootDir) {
+            return Err(changed_entry());
+        }
+        let root_name = format!(r"\??\{}:\", char::from(drive));
+        let root = open_guarded(None, OsStr::new(&root_name), true, false).map_err(|error| {
+            io::Error::other(format!("No se pudo abrir la raíz del volumen: {error}"))
+        })?;
+        let mut directories = vec![root];
+        for part in parts {
+            let Component::Normal(name) = part else {
+                return Err(changed_entry());
+            };
+            let parent = directories.last().unwrap();
+            let directory = open_guarded(Some(parent), name, true, false).map_err(|error| {
+                io::Error::other(format!(
+                    "No se pudo abrir «{}»: {error}",
+                    name.to_string_lossy()
+                ))
+            })?;
+            require_name(&directory, name)?;
+            directories.push(directory);
+        }
+        let folder = Self { directories };
+        if identity_of(folder.handle())? != expected {
+            return Err(changed_entry());
+        }
+        query_profile(folder.handle(), path).map_err(io::Error::other)?;
+        Ok(folder)
+    }
+
+    fn handle(&self) -> &File {
+        self.directories.last().unwrap()
+    }
+
+    fn entry(&self, name: &str, write: bool) -> io::Result<File> {
+        let name = OsStr::new(name);
+        let file = open_guarded(Some(self.handle()), name, false, write)?;
+        require_name(&file, name)?;
+        Ok(file)
+    }
+
+    fn rename(&self, file: &File, destination: &str) -> io::Result<()> {
+        let name = single_component(OsStr::new(destination))?;
+        let mut info = RenameInfo {
+            replace: 0,
+            directory: self.handle().as_raw_handle(),
+            length: (name.len() * 2) as u32,
+            name: [0; 256],
+        };
+        info.name[..name.len()].copy_from_slice(&name);
+        // SAFETY: Both handles are live. The buffer contains the repr(C) FILE_RENAME_INFO
+        // header and its complete UTF-16 name, including a trailing zero.
+        let mut status = IoStatus {
+            status: 0,
+            information: 0,
+        };
+        let result = unsafe {
+            NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                ptr::from_ref(&info).cast(),
+                size_of::<RenameInfo>() as u32,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if result < 0 {
+            // SAFETY: This is the status from NtSetInformationFile.
+            Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(result) } as i32,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn changed_entry() -> io::Error {
+    io::Error::other("No se pudo acreditar la entrada exacta en la carpeta seleccionada.")
+}
+
+fn single_component(name: &OsStr) -> io::Result<Vec<u16>> {
+    let wide = name.encode_wide().collect::<Vec<_>>();
+    let valid = !wide.is_empty()
+        && wide.len() <= 255
+        && name != "."
+        && name != ".."
+        && !wide
+            .iter()
+            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92));
+    if valid {
+        Ok(wide)
+    } else {
+        Err(changed_entry())
+    }
+}
+
+fn open_guarded(
+    parent: Option<&File>,
+    name: &OsStr,
+    directory: bool,
+    write: bool,
+) -> io::Result<File> {
+    let wide = if parent.is_some() {
+        single_component(name)?
+    } else {
+        name.encode_wide().collect()
+    };
+    let length = (wide.len() * 2) as u16;
+    let unicode = UnicodeString {
+        length,
+        maximum_length: length,
+        buffer: wide.as_ptr(),
+    };
+    let attributes = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root: parent.map_or(ptr::null_mut(), AsRawHandle::as_raw_handle),
+        name: &unicode,
+        attributes: 0x40, // OBJ_CASE_INSENSITIVE; exact spelling is checked on the open handle.
+        security_descriptor: ptr::null_mut(),
+        security_quality: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status = IoStatus {
+        status: 0,
+        information: 0,
+    };
+    let access = FILE_READ_ATTRIBUTES
+        | FILE_SYNCHRONIZE
+        | if directory {
+            0x21
+        } else if write {
+            FILE_DELETE
+        } else {
+            0
+        };
+    let options = 0x0020_0020 | if directory { 1 } else { 0x40 };
+    // SAFETY: All native structures are repr(C), live for this call, and contain
+    // valid lengths and handles. FILE_OPEN never creates or truncates an entry.
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            0,
+            FILE_SHARE_READ_WRITE,
+            1,
+            options,
+            ptr::null(),
+            0,
+        )
+    };
+    if result < 0 {
+        // SAFETY: The status is the value returned by NtCreateFile.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ));
+    }
+    // SAFETY: NtCreateFile succeeded and transferred the new handle to the caller.
+    let file = unsafe { File::from_raw_handle(handle) };
+    let metadata = file.metadata()?;
+    if metadata.is_dir() != directory
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(changed_entry());
+    }
+    Ok(file)
+}
+
+fn require_name(handle: &File, expected: &OsStr) -> io::Result<()> {
+    let mut info = Box::new(HandleName {
+        length: 0,
+        name: [0; 32768],
+    });
+    query_info(handle, FILE_NAME_INFO, info.as_mut())?;
+    let units = info
+        .name
+        .get(..(info.length as usize / 2))
+        .ok_or_else(changed_entry)?;
+    if units
+        .rsplit(|&unit| unit == 92)
+        .next()
+        .is_some_and(|name| name.iter().copied().eq(expected.encode_wide()))
+    {
+        Ok(())
+    } else {
+        Err(changed_entry())
+    }
+}
+
+fn identity_of(file: &File) -> io::Result<Identity> {
+    let mut identity = Identity::default();
+    query_info(file, FILE_ID_INFO, &mut identity)?;
+    Ok(identity)
+}
+
 #[derive(Debug)]
 struct Selected {
     id: String,
@@ -123,6 +499,20 @@ pub struct NativeSelection {
 }
 
 impl NativeSelection {
+    pub fn location(&self) -> Location {
+        Location {
+            path: self.directory.as_os_str().encode_wide().collect(),
+            identity: self.identity,
+        }
+    }
+
+    pub fn identities(&self) -> HashMap<String, Identity> {
+        self.entries
+            .values()
+            .map(|entry| (entry.id.clone(), entry.identity))
+            .collect()
+    }
+
     pub fn capture(mut files: Vec<FileEntry>) -> Result<Self, String> {
         let directory = files
             .first()
@@ -499,6 +889,35 @@ fn local_date(ticks: u64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::infrastructure::selection::read_selection;
+
+    #[test]
+    fn guarded_rename_keeps_occupants_and_rejects_a_substituted_directory() {
+        let storage = tempfile::tempdir().unwrap();
+        let directory = storage.path().join("lote");
+        let displaced = storage.path().join("anterior");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("original.txt"), "original").unwrap();
+        fs::write(directory.join("ocupado.txt"), "tercero").unwrap();
+        let selection =
+            NativeSelection::capture(read_selection(&[directory.join("original.txt")]).unwrap())
+                .unwrap();
+        let guarded = GuardedFolder::open(&selection.directory, selection.identity).unwrap();
+        let source = guarded.entry("original.txt", true).unwrap();
+        assert!(guarded.rename(&source, "ocupado.txt").is_err());
+        assert_eq!(fs::read(directory.join("ocupado.txt")).unwrap(), b"tercero");
+        assert!(fs::rename(&directory, &displaced).is_err());
+        guarded.rename(&source, "final.txt").unwrap();
+        assert_eq!(fs::read(directory.join("final.txt")).unwrap(), b"original");
+        drop(source);
+        drop(guarded);
+
+        fs::rename(&directory, &displaced).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::hard_link(displaced.join("final.txt"), directory.join("final.txt")).unwrap();
+        assert!(GuardedFolder::open(&selection.directory, selection.identity).is_err());
+        assert_eq!(fs::read(directory.join("final.txt")).unwrap(), b"original");
+        assert_eq!(fs::read(displaced.join("final.txt")).unwrap(), b"original");
+    }
 
     #[test]
     fn short_alias_resolves_to_the_long_entry_when_available() {

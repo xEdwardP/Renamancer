@@ -101,3 +101,21 @@ td { overflow-wrap: anywhere; }
   .panel-heading { padding-inline: 12px; }
   th, td { padding-inline: 8px; }
 }
+.batch-panel {
+  display: grid;
+  gap: 16px;
+  padding: 24px;
+  align-content: start;
+}
+
+.batch-counts, .batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+}
+
+.batch-actions { justify-content: flex-end; }
+.batch-counts { padding: 0; list-style: none; }
+.batch-table { max-height: 55vh; overflow: auto; }
+.batch-table td p { margin: 4px 0 0; }

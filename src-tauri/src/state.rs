@@ -1,5 +1,9 @@
 use renombrador_core::{
-    application::{EditPreview, PreviewRequest, Revision, calculate_preview},
+    application::{
+        EditPreview, PreviewRequest, Revision,
+        apply::{self, PlanRow},
+        calculate_preview,
+    },
     infrastructure::folder::{NativeFolder, NativeSelection},
 };
 use serde::Serialize;
@@ -32,6 +36,7 @@ pub struct PreviewResponse {
     edit_revision: u32,
     #[serde(flatten)]
     preview: EditPreview,
+    confirmation_id: Option<String>,
 }
 
 impl PreviewResponse {
@@ -40,6 +45,7 @@ impl PreviewResponse {
             selection_revision: revision.selection_revision,
             edit_revision: revision.edit_revision,
             preview,
+            confirmation_id: None,
         }
     }
 }
@@ -63,6 +69,53 @@ struct Queue {
     last_submitted: Option<u32>,
     active: bool,
     pending: Option<Work>,
+    rejected: Option<u32>,
+    reservation: Option<Operation>,
+    confirmed: Option<Confirmation>,
+    next_token: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Operation {
+    Selecting,
+    Applying,
+    Recovering,
+    OtherInstance,
+}
+
+impl Operation {
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Selecting => "selecting",
+            Self::Applying => "applying",
+            Self::Recovering => "recovering",
+            Self::OtherInstance => "otherInstance",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum RevisionNotice {
+    Accepted,
+    Stale,
+    Busy { operation: Operation },
+}
+
+pub struct Reservation(SelectionState);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.lock().reservation = None;
+    }
+}
+
+pub struct Confirmation {
+    pub request: PreviewRequest,
+    pub selection: Arc<NativeSelection>,
+    pub rows: Vec<PlanRow>,
+    token: String,
 }
 
 fn reply(result: &Sender<Response>, revision: Revision, preview: EditPreview) {
@@ -84,6 +137,7 @@ impl Queue {
     fn advance(&mut self, edit_revision: u32) {
         if edit_revision > self.edit_revision {
             self.edit_revision = edit_revision;
+            self.confirmed = None;
             self.dismiss_pending();
         }
     }
@@ -110,6 +164,8 @@ impl SelectionState {
         queue.selection_revision = queue.selection_revision.wrapping_add(1);
         queue.edit_revision = 0;
         queue.last_submitted = None;
+        queue.rejected = None;
+        queue.confirmed = None;
         queue.selection = Some(Arc::new(selection));
         Selection {
             revision: queue.selection_revision,
@@ -117,11 +173,95 @@ impl SelectionState {
         }
     }
 
-    pub fn notify(&self, revision: Revision) {
+    pub fn notify(&self, revision: Revision) -> RevisionNotice {
         let mut queue = self.lock();
-        if revision.selection_revision == queue.selection_revision && queue.selection.is_some() {
-            queue.advance(revision.edit_revision);
+        if let Some(operation @ (Operation::Applying | Operation::Recovering)) = queue.reservation {
+            return RevisionNotice::Busy { operation };
         }
+        if revision.selection_revision == queue.selection_revision
+            && queue.selection.is_some()
+            && revision.edit_revision >= queue.edit_revision
+            && queue
+                .rejected
+                .is_none_or(|limit| revision.edit_revision > limit)
+        {
+            queue.advance(revision.edit_revision);
+            RevisionNotice::Accepted
+        } else {
+            RevisionNotice::Stale
+        }
+    }
+
+    pub fn reserve(&self, operation: Operation) -> Result<Reservation, Operation> {
+        let mut queue = self.lock();
+        if let Some(existing) = queue.reservation {
+            return Err(existing);
+        }
+        queue.reservation = Some(operation);
+        Ok(Reservation(self.clone()))
+    }
+
+    pub fn claim(
+        &self,
+        revision: Revision,
+        token: &str,
+    ) -> Result<(Reservation, Confirmation), Option<Operation>> {
+        let mut queue = self.lock();
+        if let Some(existing) = queue.reservation {
+            return Err(Some(existing));
+        }
+        if !queue.current(revision)
+            || !queue
+                .confirmed
+                .as_ref()
+                .is_some_and(|item| item.token == token)
+        {
+            return Err(None);
+        }
+        queue.reservation = Some(Operation::Applying);
+        Ok((Reservation(self.clone()), queue.confirmed.take().unwrap()))
+    }
+
+    pub fn restore_confirmation(&self, confirmation: Confirmation) {
+        self.lock().confirmed = Some(confirmation);
+    }
+
+    pub fn invalidate_selection(&self) {
+        let mut queue = self.lock();
+        queue.dismiss_pending();
+        queue.selection = None;
+        queue.confirmed = None;
+        queue.selection_revision = queue.selection_revision.wrapping_add(1);
+    }
+
+    pub fn reject(&self, revision: Revision) -> Result<(), Option<Operation>> {
+        let mut queue = self.lock();
+        if let Some(op) = queue.reservation {
+            return Err(Some(op));
+        }
+        if revision.selection_revision != queue.selection_revision
+            || revision.edit_revision < queue.edit_revision
+            || queue.selection.is_none()
+        {
+            return Err(None);
+        }
+        queue.advance(revision.edit_revision);
+        queue.rejected = Some(revision.edit_revision);
+        queue.confirmed = None;
+        queue.dismiss_pending();
+        Ok(())
+    }
+
+    pub fn refreshed(
+        &self,
+        mut confirmation: Confirmation,
+        preview: EditPreview,
+    ) -> PreviewResponse {
+        let revision = confirmation.request.revision;
+        confirmation.rows = apply::projection(&preview, &confirmation.selection.files);
+        let mut response = PreviewResponse::new(revision, preview);
+        self.lock().issue(confirmation, &mut response);
+        response
     }
 
     pub async fn preview(&self, request: PreviewRequest) -> Response {
@@ -140,9 +280,22 @@ impl SelectionState {
         let mut queue = self.lock();
         let revision = request.revision;
         let (result, response) = channel(1);
+        if let Some(operation @ (Operation::Applying | Operation::Recovering)) = queue.reservation {
+            reply(
+                &result,
+                revision,
+                EditPreview::Busy {
+                    operation: operation.wire(),
+                },
+            );
+            return Ok((response, None));
+        }
         let selected = queue.selection.as_ref().filter(|_| {
             revision.selection_revision == queue.selection_revision
                 && revision.edit_revision >= queue.edit_revision
+                && queue
+                    .rejected
+                    .is_none_or(|limit| revision.edit_revision > limit)
         });
         let Some(selected) = selected else {
             reply(&result, revision, EditPreview::Stale);
@@ -215,23 +368,51 @@ impl SelectionState {
             let revision = request.revision;
             let state = self.clone();
             let outcome = spawn_blocking(move || {
-                let current = || state.lock().current(revision);
-                calculate_preview(
+                let current = || {
+                    let queue = state.lock();
+                    queue.can_publish(revision)
+                };
+                let preview = calculate_preview(
                     &selection.files,
                     &request,
                     &mut NativeFolder::new(&selection),
                     &current,
+                );
+                let rows = apply::projection(&preview, &selection.files);
+                (
+                    preview,
+                    Confirmation {
+                        request,
+                        selection,
+                        rows,
+                        token: String::new(),
+                    },
                 )
             })
             .await
             .map_err(|_| PREVIEW_FAILURE);
-            let Some(next) = self.complete(revision, &result, outcome) else {
+            let mut queue = self.lock();
+            if queue.can_publish(revision) {
+                let response = outcome.map(|(preview, confirmation)| {
+                    let mut response = PreviewResponse::new(revision, preview);
+                    queue.issue(confirmation, &mut response);
+                    response
+                });
+                let _ = result.try_send(response);
+            } else {
+                reply(&result, revision, EditPreview::Stale);
+            }
+            let next = queue.pending.take();
+            queue.active = next.is_some();
+            drop(queue);
+            let Some(next) = next else {
                 return;
             };
             work = next;
         }
     }
 
+    #[cfg(all(test, windows))]
     fn complete(
         &self,
         revision: Revision,
@@ -239,7 +420,7 @@ impl SelectionState {
         outcome: Result<EditPreview, &'static str>,
     ) -> Option<Work> {
         let mut queue = self.lock();
-        if queue.current(revision) {
+        if queue.can_publish(revision) {
             let _ = result.try_send(outcome.map(|preview| PreviewResponse::new(revision, preview)));
         } else {
             reply(result, revision, EditPreview::Stale);
@@ -247,6 +428,33 @@ impl SelectionState {
         let next = queue.pending.take();
         queue.active = next.is_some();
         next
+    }
+}
+
+impl Queue {
+    fn can_publish(&self, revision: Revision) -> bool {
+        self.current(revision)
+            && self
+                .rejected
+                .is_none_or(|limit| revision.edit_revision > limit)
+            && !matches!(
+                self.reservation,
+                Some(Operation::Applying | Operation::Recovering)
+            )
+    }
+
+    fn issue(&mut self, mut confirmation: Confirmation, response: &mut PreviewResponse) {
+        if confirmation.request.draft_file_id.is_none()
+            && confirmation
+                .rows
+                .iter()
+                .any(|row| row.status == Some(renombrador_core::application::Status::Ready))
+        {
+            self.next_token += 1;
+            confirmation.token = self.next_token.to_string();
+            response.confirmation_id = Some(confirmation.token.clone());
+            self.confirmed = Some(confirmation);
+        }
     }
 }
 
@@ -472,6 +680,7 @@ mod tests {
             selection_revision: u32,
             edit_revision: u32,
             status: String,
+            confirmation_id: Option<String>,
             #[serde(default)]
             rows: Vec<WireRow>,
             #[serde(default)]
@@ -486,7 +695,9 @@ mod tests {
             .manage(state)
             .invoke_handler(tauri::generate_handler![
                 crate::commands::generate_preview,
-                crate::commands::notify_preview_revision
+                crate::commands::notify_preview_revision,
+                crate::commands::apply_batch,
+                crate::commands::reject_preview
             ])
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -517,7 +728,7 @@ mod tests {
         ].into_iter().enumerate() {
             let edit = index + 1;
             invoke("notify_preview_revision", format!(r#"{{"request":{{"selectionRevision":1,"editRevision":{edit}}}}}"#))
-                .unwrap().deserialize::<()>().unwrap();
+                .unwrap().deserialize::<serde_json::Value>().unwrap();
             let result = invoke("generate_preview", format!(
                 r#"{{"request":{{"selectionRevision":1,"editRevision":{edit},"config":{config},"sort":{{"column":"name","direction":"asc"}},"excludedIds":[]}}}}"#
             )).unwrap().deserialize::<WireResponse>().unwrap();
@@ -528,6 +739,7 @@ mod tests {
             assert!(!result.rows[0].retryable);
             if name.is_some() {
                 assert_eq!(result.status, "ready", "{result:?}");
+                assert!(result.confirmation_id.is_some());
                 assert!(!result.rows[0].name_edit.as_ref().unwrap().can_save);
             } else {
                 assert_eq!(result.status, "invalid");
@@ -561,6 +773,7 @@ mod tests {
             .deserialize::<WireResponse>()
             .unwrap();
         assert_eq!(result.status, "ready");
+        assert!(result.confirmation_id.is_none());
         assert_eq!(result.rows[0].proposed_name.as_deref(), Some("revisado.v2"));
         let edit = result.rows[0].name_edit.as_ref().unwrap();
         assert_eq!(edit.base, "revisado.v2");
@@ -586,7 +799,7 @@ mod tests {
             r#"{"request":{"selectionRevision":1,"editRevision":10}}"#.into(),
         )
         .unwrap()
-        .deserialize::<()>()
+        .deserialize::<serde_json::Value>()
         .unwrap();
         assert!(preview(10, "[]", r#","draftFileId":"f0""#).is_err());
         let stale = preview(9, "[]", "")
@@ -594,6 +807,36 @@ mod tests {
             .deserialize::<WireResponse>()
             .unwrap();
         assert_eq!(stale.status, "stale");
+        let old = result.confirmation_id.unwrap();
+        let reject = invoke(
+            "reject_preview",
+            r#"{"request":{"selectionRevision":1,"editRevision":11}}"#.into(),
+        )
+        .unwrap()
+        .deserialize::<serde_json::Value>()
+        .unwrap();
+        assert_eq!(reject["status"], "rejected");
+        let ignored = preview(11, "[]", "")
+            .unwrap()
+            .deserialize::<WireResponse>()
+            .unwrap();
+        assert_eq!(ignored.status, "stale");
+        let attempt = invoke(
+            "apply_batch",
+            serde_json::json!({
+                "request": {"selectionRevision": 1, "editRevision": 8, "confirmationId": old}
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .deserialize::<serde_json::Value>()
+        .unwrap();
+        assert_eq!(attempt["status"], "staleConfirmation");
+        let fresh = preview(12, "[]", "")
+            .unwrap()
+            .deserialize::<WireResponse>()
+            .unwrap();
+        assert!(fresh.confirmation_id.is_some());
         assert_eq!(fs::read(fixture.0.join("video.1.mp4")).unwrap(), before);
     }
 }

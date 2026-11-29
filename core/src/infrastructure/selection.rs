@@ -105,7 +105,7 @@ fn unavailable(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn is_local(path: &Path) -> bool {
+pub(super) fn is_local(path: &Path) -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetDriveTypeW(root: *const u16) -> u32;

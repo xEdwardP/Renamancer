@@ -9,7 +9,7 @@ type Request = PreviewRequest & {
   fail: (error: string) => void;
 };
 
-function fixture() {
+function fixture(overrides: Partial<Api> = {}) {
   const selections: PickResult[] = [];
   const requests: Request[] = [];
   const notices: Revision[] = [];
@@ -17,6 +17,11 @@ function fixture() {
   const store = createPreviewStore({
     async pickFiles() { return selections.shift() ?? { status: 'cancelled' }; },
     async notifyRevision(revision) { notices.push(revision); },
+    async apply() { return { status: 'staleConfirmation' }; },
+    async reject() { return { status: 'rejected' }; },
+    async checkRecovery() { return { status: 'noPending' }; },
+    async revert() { return { status: 'busy' }; },
+    async keep() { return { status: 'busy' }; },
     preview(input) {
       return new Promise<Response>((complete, fail) => {
         const request = { ...input, complete, fail };
@@ -29,6 +34,7 @@ function fixture() {
         }
       });
     },
+    ...overrides,
   }, 0);
 
   return {
@@ -50,7 +56,49 @@ function fixture() {
   };
 }
 
-function ready({ selectionRevision, editRevision }: Revision, name: string, nameEdit: NameEdit | null = null): Response {
+test('a recalculated plan replaces the token and a double click only confirms once', async () => {
+  let confirmations = 0;
+  const app = fixture({
+    async apply(request) {
+      confirmations += 1;
+      assert.equal(request.confirmationId, 'original');
+      return { status: 'previewChanged', preview: {
+        ...ready(request, 'revalidado.mp4'), status: 'ready', confirmationId: 'nuevo',
+      } };
+    },
+  });
+  await app.select(1, 'video.1.mp4');
+  const preview = await app.next();
+  preview.complete({ ...ready(preview, 'original.mp4'), status: 'ready', confirmationId: 'original' });
+  await Promise.resolve();
+  await Promise.all([app.store.getState().apply(), app.store.getState().apply()]);
+  assert.equal(confirmations, 1);
+  const view = app.screen().view;
+  assert.equal(view.status, 'ready');
+  assert.equal(view.confirmationId, 'nuevo');
+  assert.equal(view.rows[0].proposedName, 'revalidado.mp4');
+});
+
+test('a lost apply response checks recovery and never repeats the confirmation', async () => {
+  let applied = 0;
+  let checked = 0;
+  const app = fixture({
+    async apply() { applied += 1; throw new Error('IPC cerrado'); },
+    async checkRecovery() { checked += 1; return { status: 'noPending' }; },
+  });
+  await app.select(1, 'video.1.mp4');
+  const preview = await app.next();
+  preview.complete({ ...ready(preview, 'S01E01.mp4'), status: 'ready', confirmationId: 'confirmar' });
+  await Promise.resolve();
+  await app.store.getState().apply();
+  await app.store.getState().apply();
+  assert.equal(applied, 1);
+  assert.equal(checked, 1);
+  assert.equal(app.store.getState().screen.kind, 'inicio');
+  assert.match(app.store.getState().notice ?? '', /No se pudo confirmar/);
+});
+
+function ready({ selectionRevision, editRevision }: Revision, name: string, nameEdit: NameEdit | null = null): Extract<Response, { status: 'ready' }> {
   return {
     selectionRevision, editRevision, status: 'ready',
     rows: [{ fileId: 'f0', status: 'ready', proposedName: name, reason: null, nameEdit, retryable: false }],
@@ -231,8 +279,11 @@ test('saving requires the current draft and corrections survive rule changes unt
   await Promise.resolve();
   state().saveName();
   assert.equal(state().draft, null);
-  assert.equal(app.screen().view, result);
-  assert.equal(app.notices.at(-1)?.editRevision, current.editRevision);
+  assert.equal(app.screen().view.status, 'loading');
+  const confirmed = await app.next();
+  assert.equal(confirmed.editRevision, current.editRevision + 1);
+  assert.equal(confirmed.draftFileId, undefined);
+  assert.deepEqual(confirmed.manualNames, current.manualNames);
 
   state().toggleFile('f0');
   assert.deepEqual((await app.next()).manualNames, current.manualNames);

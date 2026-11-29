@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod folder;
 
 use crate::domain::{
@@ -113,7 +114,7 @@ impl<'de> Deserialize<'de> for ManualName {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
     Ready,
@@ -121,6 +122,29 @@ pub enum Status {
     Excluded,
     Conflict,
     Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveKind {
+    Free,
+    CaseOnly,
+    DependsOn(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanCause {
+    NoMatch,
+    SameName,
+    Duplicate,
+    ExternalFile,
+    ExternalFolder,
+    SelectedOccupant(String),
+    UnknownNames,
+    Alias,
+    Capitalization,
+    Origin(OriginFailure),
+    DestinationRead,
+    Rule(&'static str),
 }
 
 #[derive(Debug, Serialize)]
@@ -132,6 +156,10 @@ pub struct Row {
     pub reason: Option<String>,
     pub name_edit: Option<NameEdit>,
     pub retryable: bool,
+    #[serde(skip)]
+    pub move_kind: Option<MoveKind>,
+    #[serde(skip)]
+    pub plan_cause: Option<PlanCause>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -177,6 +205,9 @@ pub enum EditPreview {
         reason: &'static str,
     },
     Stale,
+    Busy {
+        operation: &'static str,
+    },
 }
 
 pub fn calculate_preview(
@@ -211,6 +242,8 @@ pub fn calculate_preview(
             reason: None,
             name_edit: None,
             retryable: false,
+            move_kind: None,
+            plan_cause: None,
         })
         .collect::<Vec<_>>();
     let rule = match request.config.build() {
@@ -254,6 +287,7 @@ pub fn calculate_preview(
                     .copied()
                     .unwrap_or(OriginFailure::ReadFailed);
                 row.set(Status::Error, Some(cause.reason()));
+                row.plan_cause = Some(PlanCause::Origin(cause));
                 row.retryable = cause == OriginFailure::ReadFailed;
                 continue;
             }
@@ -297,10 +331,19 @@ pub fn calculate_preview(
             save_reason: None,
         });
         match result {
-            Ok(Candidate::NoMatch) => row.set(Status::Unchanged, Some("No coincide")),
-            Ok(Candidate::Unchanged) => row.set(Status::Unchanged, Some("El nombre queda igual")),
+            Ok(Candidate::NoMatch) => {
+                row.set(Status::Unchanged, Some("No coincide"));
+                row.plan_cause = Some(PlanCause::NoMatch);
+            }
+            Ok(Candidate::Unchanged) => {
+                row.set(Status::Unchanged, Some("El nombre queda igual"));
+                row.plan_cause = Some(PlanCause::SameName);
+            }
             Ok(Candidate::Proposed(name)) => candidates[index] = Some(name),
-            Err(reason) => row.set(Status::Error, Some(reason)),
+            Err(reason) => {
+                row.set(Status::Error, Some(reason));
+                row.plan_cause = Some(PlanCause::Rule(reason));
+            }
         }
     }
     let Some(classified) = plan::classify(&candidates, current) else {
@@ -329,6 +372,37 @@ pub fn calculate_preview(
             .filter(|_| result.is_none() || needs_supplement)
         {
             let hit = folder.lookup(name, files[index]);
+            rows[index].plan_cause = match &hit.occupancy {
+                Occupancy::Immovable { directory: true } => Some(PlanCause::ExternalFolder),
+                Occupancy::Immovable { directory: false } => Some(PlanCause::ExternalFile),
+                Occupancy::ReadFailed => Some(PlanCause::DestinationRead),
+                Occupancy::Unknown(reason) => Some(PlanCause::Rule(reason)),
+                Occupancy::Selected {
+                    id,
+                    alias,
+                    case_only,
+                } if id == &rows[index].file_id && !case_only => Some(if *alias {
+                    PlanCause::Alias
+                } else {
+                    PlanCause::Capitalization
+                }),
+                Occupancy::Selected { id, .. } if id != &rows[index].file_id => {
+                    Some(PlanCause::SelectedOccupant(id.clone()))
+                }
+                _ => None,
+            };
+            rows[index].move_kind = match &hit.occupancy {
+                Occupancy::Free => Some(MoveKind::Free),
+                Occupancy::Selected {
+                    id,
+                    case_only: true,
+                    ..
+                } if id == &rows[index].file_id => Some(MoveKind::CaseOnly),
+                Occupancy::Selected {
+                    id, alias: false, ..
+                } if id != &rows[index].file_id => Some(MoveKind::DependsOn(id.clone())),
+                _ => None,
+            };
             invalidated.extend(hit.invalidated_source);
             rows[index].retryable = matches!(hit.occupancy, Occupancy::ReadFailed);
             Some(occupancy_check(hit.occupancy, index, &rows, &files, &ids))
@@ -339,7 +413,14 @@ pub fn calculate_preview(
             supplemental = lookup.clone();
         }
         let check = match result {
-            Some(outcome) => Check::Terminal(outcome),
+            Some(outcome) => {
+                rows[index].plan_cause = match outcome {
+                    Outcome::Conflict(_) => Some(PlanCause::Duplicate),
+                    Outcome::UncertainNames => Some(PlanCause::UnknownNames),
+                    _ => None,
+                };
+                Check::Terminal(outcome)
+            }
             None => lookup.unwrap_or_else(|| {
                 if rows[index].retryable
                     || rows[index]
@@ -362,6 +443,7 @@ pub fn calculate_preview(
         {
             let row = &mut rows[index];
             row.name_edit = None;
+            row.plan_cause = Some(PlanCause::Origin(cause));
             row.retryable = cause == OriginFailure::ReadFailed;
             checks[index] = if row.retryable {
                 Check::Unverified(cause.reason().into())
@@ -406,13 +488,19 @@ pub fn calculate_preview(
         match decision {
             Some(Outcome::Ready) => {
                 row.set(Status::Ready, None);
+                row.plan_cause = None;
                 row.proposed_name = candidate;
             }
             Some(Outcome::Conflict(reason)) => {
                 row.set(Status::Conflict, Some(&reason));
                 row.proposed_name = candidate;
             }
-            Some(Outcome::Error(reason)) => row.set(Status::Error, Some(&reason)),
+            Some(Outcome::Error(reason)) => {
+                if reason == plan::UNCERTAIN_ALIAS {
+                    row.plan_cause = Some(PlanCause::Alias);
+                }
+                row.set(Status::Error, Some(&reason));
+            }
             Some(Outcome::UncertainNames) => row.set(Status::Error, Some(plan::UNCERTAIN_NAMES)),
             None => {}
         }

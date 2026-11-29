@@ -10,6 +10,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::pick_files,
             commands::generate_preview,
+            commands::apply_batch,
+            commands::reject_preview,
+            commands::check_pending_batch,
+            commands::revert_pending_batch,
+            commands::keep_pending_batch,
             commands::notify_preview_revision
         ])
         .run(tauri::generate_context!())

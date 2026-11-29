@@ -27,6 +27,10 @@ type Props = {
   onRestoreName(id: string): void;
   onFocusSelect(): void;
   onRetry(): void;
+  applying: boolean;
+  picking: boolean;
+  onApply(): void;
+  onReject(): void;
 };
 
 const sizes = new Intl.NumberFormat('es', { maximumFractionDigits: 1 });
@@ -58,7 +62,7 @@ function StatusCell({ status, reason }: { status: RowStatus | null; reason?: str
 export function Editor({
   screen, rule, sort, excludedIds, manualNames, draft, advanced, onAdvanced, onMode,
   onEdit, onSort, onToggleFile, onToggleAll, onOpenName, onEditName, onSaveName,
-  onCancelName, onRestoreName, onFocusSelect, onRetry,
+  onCancelName, onRestoreName, onFocusSelect, onRetry, applying, picking, onApply, onReject,
 }: Props) {
   const { selection, orderedIds, view } = screen;
   const rows = 'rows' in view ? view.rows : [];
@@ -91,7 +95,9 @@ export function Editor({
   const errors = view.status === 'invalid' ? view.errors : [];
   const needsDistinctNames = rows.some(({ reason }) => reason === 'No se pudo verificar que los destinos propuestos sean distintos.');
   const count = (status: RowStatus) => rows.filter((row) => row.status === status).length;
-  const summary = view.status === 'loading' ? 'Calculando vista previa…' :
+  const summary = applying ? 'Comprobando y aplicando el lote…' :
+    view.status === 'loading' ? 'Calculando vista previa…' :
+    view.status === 'rejected' ? 'Vista previa descartada' :
     view.status === 'invalid' ? 'Corrige la regla para ver la vista previa' :
     view.status === 'failed' ? view.message :
     view.status === 'folderFailure' ? view.reason :
@@ -103,7 +109,7 @@ export function Editor({
       count('error') + ' con error',
     ].join(' · ');
   const Arrow = sort.direction === 'asc' ? ArrowUp : ArrowDown;
-  const retry = view.status === 'failed' ||
+  const retry = view.status === 'failed' || view.status === 'rejected' ||
     (view.status === 'folderFailure' && view.action === 'retry') ||
     (view.status === 'ready' && rows.some((row) => row.retryable && !excluded.has(row.fileId)));
   const draftRow = draft ? checkedDraft(screen, draft) : undefined;
@@ -113,7 +119,7 @@ export function Editor({
 
   return (
     <>
-      <div className="editor">
+      <div className="editor" inert={applying}>
         <section className="panel preview" aria-labelledby="preview-title">
           <header className="panel-heading">
             <h1 id="preview-title"><Eye size={22} aria-hidden="true" />Vista previa</h1>
@@ -190,9 +196,17 @@ export function Editor({
               : 'Conserva una parte distinta del nombre actual en cada nombre propuesto.'}</p>
           )}
         </div>
-        {!draft && retry && (
-          <button className="select" onClick={onRetry}>Reintentar</button>
-        )}
+        <div className="batch-actions">
+          {!draft && (retry || (view.status === 'ready' && !view.confirmationId)) &&
+            <button className="select" disabled={applying} onClick={onRetry}>
+              {retry && view.status !== 'rejected' ? 'Reintentar' : 'Recalcular'}
+            </button>}
+          <button className="select" onClick={onReject} disabled={!!draft || applying || picking || view.status === 'rejected'}>Rechazar</button>
+          <button className="select primary" onClick={onApply}
+            disabled={!!draft || applying || picking || view.status !== 'ready' || !view.confirmationId || !count('ready')}>
+            {count('ready') ? `Aceptar y renombrar ${count('ready')} ${count('ready') === 1 ? 'archivo' : 'archivos'}` : 'Aceptar y renombrar'}
+          </button>
+        </div>
       </footer>
       {draft && <NameEditor draft={draft} fileName={files.get(draft.fileId)?.name ?? ''}
         message={draftMessage} pending={view.status === 'loading'} canSave={draftRow?.nameEdit?.canSave === true}

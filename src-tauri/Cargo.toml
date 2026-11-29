@@ -9,6 +9,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 renombrador-core = { path = "../core" }
 serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 

@@ -1,5 +1,5 @@
 import { createStore } from 'zustand/vanilla';
-import type { Api, Mode, Preview, PreviewRow, Revision, Rule, Selection, Sort, SortColumn } from '../types.ts';
+import type { Api, BatchReport, BatchResponse, Mode, Preview, PreviewRow, RecoveryState, Revision, Rule, Selection, Sort, SortColumn } from '../types.ts';
 
 const defaultForms: Record<Mode, Rule> = {
   episode: { mode: 'episode', season: '1', digits: '2', pattern: '([0-9]+)[^0-9]*$', template: 'S{temporada}E{episodio}{ext}', extension: { kind: 'keep' } },
@@ -8,7 +8,7 @@ const defaultForms: Record<Mode, Rule> = {
   text: { mode: 'text', search: '', replacement: '', prefix: '', suffix: '', capitalization: 'keep', extension: { kind: 'keep' } },
 };
 
-type View = { status: 'loading' } | { status: 'failed'; message: string } | (Revision & Exclude<Preview, { status: 'stale' }>);
+type View = { status: 'loading' | 'rejected' } | { status: 'failed'; message: string } | (Revision & Exclude<Preview, { status: 'stale' | 'busy' }>);
 
 export type EditorScreen = { kind: 'edicion'; selection: Selection; orderedIds: string[]; view: View };
 type Screen = { kind: 'inicio' } | EditorScreen;
@@ -46,6 +46,10 @@ type PreviewState = {
   picking: boolean;
   notice: string | null;
   advanced: boolean;
+  applying: boolean;
+  checkingRecovery: boolean;
+  recovery: RecoveryState | null;
+  report: BatchReport | null;
   clearNotice(): void;
   setAdvanced(advanced: boolean): void;
   pickFiles(): Promise<void>;
@@ -60,12 +64,46 @@ type PreviewState = {
   cancelName(): void;
   restoreName(id: string): void;
   retry(): void;
+  apply(): Promise<void>;
+  reject(): Promise<void>;
+  consultRecovery(): Promise<void>;
+  resolveRecovery(keep: boolean): Promise<void>;
+  goHome(): void;
 };
 
 export function createPreviewStore(api: Api, debounce = 140) {
   return createStore<PreviewState>((set, get) => {
     let editRevision = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let pendingAction = 0;
+
+    const locked = () => {
+      const { applying, checkingRecovery, recovery, report } = get();
+      return applying || checkingRecovery || !!recovery || !!report;
+    };
+
+    function home() {
+      clearTimeout(timer);
+      ++editRevision;
+      set({ screen: { kind: 'inicio' }, excludedIds: [], manualNames: {}, draft: null, report: null, recovery: null });
+    }
+
+    function recoveryState(recovery: RecoveryState) {
+      if (recovery.status === 'noPending') set({ recovery: null });
+      else set({ recovery, report: null });
+    }
+
+    function batchReply(response: BatchResponse) {
+      if (response.status === 'result') {
+        home();
+        set({ report: response.report });
+      }
+      if (response.status === 'recoveryRequired' || response.status === 'recoveryChanged') {
+        if (response.recovery.status === 'noPending') home();
+        else recoveryState(response.recovery);
+      }
+      if (response.status === 'busy') set({ notice: 'Hay otra operación en curso.' });
+    }
 
     function schedule(selection: Selection) {
       const { screen, mode, forms, sort, excludedIds, manualNames, draft } = get();
@@ -98,6 +136,10 @@ export function createPreviewStore(api: Api, debounce = 140) {
           });
           if (!current() || response.selectionRevision !== revision.selectionRevision ||
               response.editRevision !== revision.editRevision || response.status === 'stale') return;
+          if (response.status === 'busy') {
+            set({ screen: { kind: 'edicion', selection, orderedIds, view: { status: 'failed', message: 'Hay otra operación en curso.' } } });
+            return;
+          }
           const openAdvanced = mode === 'episode' && response.status === 'invalid' &&
             response.errors.some(({ field }) => field === 'pattern' || field === 'template');
           set({
@@ -115,7 +157,7 @@ export function createPreviewStore(api: Api, debounce = 140) {
 
     function recalculate() {
       const { screen } = get();
-      if (screen.kind === 'edicion') schedule(screen.selection);
+      if (!locked() && screen.kind === 'edicion') schedule(screen.selection);
     }
 
     return {
@@ -128,11 +170,15 @@ export function createPreviewStore(api: Api, debounce = 140) {
       draft: null,
       advanced: false,
       picking: false,
+      applying: false,
+      checkingRecovery: false,
+      recovery: null,
+      report: null,
       notice: null,
       clearNotice: () => set({ notice: null }),
-      setAdvanced: (advanced) => set({ advanced }),
+      setAdvanced: (advanced) => { if (!locked()) set({ advanced }); },
       async pickFiles() {
-        if (get().picking || get().draft) return;
+        if (locked() || get().picking || get().draft) return;
         set({ picking: true, notice: null });
         try {
           const result = await api.pickFiles();
@@ -142,6 +188,7 @@ export function createPreviewStore(api: Api, debounce = 140) {
             schedule(result.selection);
           }
           if (result.status === 'rejected') set({ notice: result.reason });
+          if (result.status === 'busy') set({ notice: 'Hay otra operación en curso.' });
         } catch (error) {
           set({ notice: typeof error === 'string' ? error : 'No se pudo abrir el selector de archivos.' });
         } finally {
@@ -149,36 +196,36 @@ export function createPreviewStore(api: Api, debounce = 140) {
         }
       },
       setMode(mode) {
-        if (mode === get().mode || get().draft) return;
+        if (locked() || mode === get().mode || get().draft) return;
         set({ mode });
         recalculate();
       },
       edit(rule) {
-        if (get().draft) return;
+        if (locked() || get().draft) return;
         set(({ forms }) => ({ forms: { ...forms, [rule.mode]: rule } }));
         recalculate();
       },
       sortBy(column) {
-        if (get().draft) return;
+        if (locked() || get().draft) return;
         const { sort } = get();
         set({ sort: { column, direction: column === sort.column && sort.direction === 'asc' ? 'desc' : 'asc' } });
         recalculate();
       },
       toggleFile(id) {
         const { excludedIds, draft, screen } = get();
-        if (draft || screen.kind !== 'edicion' || !screen.selection.files.some((file) => file.id === id)) return;
+        if (locked() || draft || screen.kind !== 'edicion' || !screen.selection.files.some((file) => file.id === id)) return;
         set({ excludedIds: excludedIds.includes(id) ? excludedIds.filter((item) => item !== id) : [...excludedIds, id] });
         recalculate();
       },
       toggleAll() {
         const { draft, excludedIds, screen } = get();
-        if (draft || screen.kind !== 'edicion' || screen.selection.files.length === 0) return;
+        if (locked() || draft || screen.kind !== 'edicion' || screen.selection.files.length === 0) return;
         set({ excludedIds: excludedIds.length === 0 ? screen.selection.files.map(({ id }) => id) : [] });
         recalculate();
       },
       openNameEditor(id) {
         const { screen, draft, picking, excludedIds } = get();
-        if (draft || picking || screen.kind !== 'edicion' || screen.view.status !== 'ready' || excludedIds.includes(id)) return;
+        if (locked() || draft || picking || screen.kind !== 'edicion' || screen.view.status !== 'ready' || excludedIds.includes(id)) return;
         const info = screen.view.rows.find(({ fileId }) => fileId === id)?.nameEdit;
         if (!info) return;
         const fallback = info.source === 'generationError';
@@ -187,30 +234,101 @@ export function createPreviewStore(api: Api, debounce = 140) {
       },
       editName(base) {
         const { draft } = get();
-        if (!draft || draft.base === base) return;
+        if (locked() || !draft || draft.base === base) return;
         set({ draft: { ...draft, base, revision: null } });
         recalculate();
       },
       saveName() {
         const { screen, draft, manualNames } = get();
-        if (!draft || !usesDraft(draft) || screen.kind !== 'edicion' || !checkedDraft(screen, draft)?.nameEdit?.canSave) return;
+        if (locked() || !draft || !usesDraft(draft) || screen.kind !== 'edicion' || !checkedDraft(screen, draft)?.nameEdit?.canSave) return;
         set({ draft: null, manualNames: { ...manualNames, [draft.fileId]: draft.base } });
+        recalculate();
       },
       cancelName() {
         const { draft } = get();
-        if (!draft) return;
+        if (locked() || !draft) return;
         set({ draft: null });
         if (draft.revision) recalculate();
       },
       restoreName(id) {
         const { draft, manualNames } = get();
-        if (draft || !Object.hasOwn(manualNames, id)) return;
+        if (locked() || draft || !Object.hasOwn(manualNames, id)) return;
         const next = { ...manualNames };
         delete next[id];
         set({ manualNames: next });
         recalculate();
       },
       retry: recalculate,
+      async apply() {
+        const { screen, draft, picking } = get();
+        if (locked() || draft || picking || screen.kind !== 'edicion' || screen.view.status !== 'ready' || !screen.view.confirmationId) return;
+        const { selectionRevision, editRevision: revision, confirmationId } = screen.view;
+        const attempt = ++pendingAction;
+        set({ applying: true, notice: null });
+        try {
+          const response = await api.apply({ selectionRevision, editRevision: revision, confirmationId });
+          if (attempt !== pendingAction || get().screen !== screen) return;
+          if (response.status === 'previewChanged' && 'rows' in response.preview &&
+              response.preview.selectionRevision === selectionRevision && response.preview.editRevision === revision) {
+            const preview = response.preview;
+            set({ screen: { ...screen, orderedIds: preview.rows.map((row) => row.fileId), view: preview },
+              notice: 'La vista previa cambió. Revísala antes de confirmar de nuevo.' });
+          } else if (response.status === 'staleConfirmation') {
+            set({ screen: { ...screen, view: { ...screen.view, confirmationId: null } },
+              notice: 'La confirmación venció. Vuelve a calcular la vista previa.' });
+          } else {
+            batchReply(response);
+          }
+        } catch {
+          if (attempt !== pendingAction) return;
+          home();
+          set({ notice: 'No se pudo confirmar el resultado. Comprueba los archivos antes de iniciar otro lote.' });
+          try { recoveryState(await api.checkRecovery()); }
+          catch { set({ recovery: { status: 'unreadable', reason: 'No se pudo consultar el diario. Vuelve a comprobarlo.' } }); }
+        } finally {
+          if (attempt === pendingAction) set({ applying: false });
+        }
+      },
+      async reject() {
+        const { screen, draft, picking } = get();
+        if (locked() || draft || picking || screen.kind !== 'edicion' || screen.view.status === 'rejected') return;
+        const revision = { selectionRevision: screen.selection.revision, editRevision };
+        clearTimeout(timer);
+        const ignored = ++editRevision;
+        set({ screen: { ...screen, view: { status: 'rejected' } } });
+        try {
+          const response = await api.reject(revision);
+          if (editRevision !== ignored || get().screen.kind !== 'edicion') return;
+          if (response.status === 'busy') {
+            const view = screen.view.status === 'loading' ? { status: 'rejected' as const } : screen.view;
+            set({ screen: { ...screen, view }, notice: 'Hay otra operación en curso.' });
+          }
+        } catch {
+          if (editRevision === ignored) set({ notice: 'No se pudo confirmar el rechazo. Vuelve a calcular la vista previa.' });
+        }
+      },
+      async consultRecovery() {
+        if (get().applying || get().checkingRecovery || get().picking) return;
+        set({ checkingRecovery: true });
+        try { recoveryState(await api.checkRecovery()); }
+        catch { set({ recovery: { status: 'unreadable', reason: 'No se pudo consultar el diario.' } }); }
+        finally { set({ checkingRecovery: false }); }
+      },
+      async resolveRecovery(keep) {
+        const { recovery, applying, checkingRecovery } = get();
+        if (applying || checkingRecovery || recovery?.status !== 'pending' || !(keep ? recovery.canKeep : recovery.canRevert)) return;
+        set({ applying: true, notice: null });
+        try {
+          const response = keep
+            ? await api.keep({ lotId: recovery.lotId, observedPosition: recovery.observedPosition, recoveryToken: recovery.recoveryToken })
+            : await api.revert({ lotId: recovery.lotId });
+          batchReply(response);
+        } catch {
+          try { recoveryState(await api.checkRecovery()); }
+          catch { set({ recovery: { status: 'unreadable', reason: 'No se pudo consultar el diario. Vuelve a comprobarlo.' } }); }
+        } finally { set({ applying: false }); }
+      },
+      goHome: home,
     };
   });
 }

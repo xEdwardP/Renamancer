@@ -12,6 +12,7 @@ export type FileEntry = { id: string; name: string; size: number; kind: string }
 export type Selection = { revision: number; files: FileEntry[] };
 export type PickResult =
   | { status: 'cancelled' }
+  | { status: 'busy' }
   | { status: 'rejected'; reason: string }
   | { status: 'replaced'; selection: Selection };
 
@@ -46,13 +47,50 @@ export type PreviewRow = {
 export type Field = 'season' | 'digits' | 'pattern' | 'template' | 'start' | 'step' | 'width' | 'extension';
 export type FieldError = { field: Field; message: string };
 export type Preview =
-  | { status: 'ready'; rows: PreviewRow[] }
+  | { status: 'ready'; rows: PreviewRow[]; confirmationId?: string | null }
   | { status: 'invalid'; rows: PreviewRow[]; errors: FieldError[] }
   | { status: 'folderFailure'; rows: PreviewRow[]; action: 'retry' | 'reselect'; reason: string }
+  | { status: 'busy'; operation: string }
   | { status: 'stale' };
+
+export type ReportRow = {
+  originalName: string;
+  proposedName: string | null;
+  currentName: string | null;
+  expectedName: string | null;
+  status: 'applied' | 'restored' | 'failedWithoutMove' | 'unchangedAfterInterruption' | 'notAttempted' | 'omitted' | 'pending';
+  reason: string | null;
+};
+
+export type BatchReport = {
+  lotId: string | null;
+  batchStatus: 'preparationFailed' | 'applied' | 'reverted' | 'kept' | 'pending';
+  incident: {
+    phase: 'preparation' | 'forward' | 'reverse' | 'journal' | 'verification' | 'cleanup';
+    message: string;
+  } | null;
+  rows: ReportRow[];
+};
+
+export type RecoveryRequest = { lotId: string; observedPosition?: string; recoveryToken?: string };
+export type RecoveryState =
+  | { status: 'noPending' | 'busy' }
+  | { status: 'unreadable' | 'cleanupPending'; reason: string }
+  | ({ status: 'pending'; report: BatchReport; canKeep: boolean; canRevert: boolean } & Required<RecoveryRequest>);
+
+export type BatchResponse =
+  | { status: 'previewChanged'; preview: Revision & Preview }
+  | { status: 'staleConfirmation' | 'busy' | 'rejected' }
+  | { status: 'recoveryRequired' | 'recoveryChanged'; recovery: RecoveryState }
+  | { status: 'result'; report: BatchReport };
 
 export interface Api {
   pickFiles(): Promise<PickResult>;
-  notifyRevision(request: Revision): Promise<void>;
+  notifyRevision(request: Revision): Promise<void | { status: 'accepted' | 'stale' | 'busy' }>;
   preview(request: PreviewRequest): Promise<Revision & Preview>;
+  apply(request: Revision & { confirmationId: string }): Promise<BatchResponse>;
+  reject(request: Revision): Promise<BatchResponse>;
+  checkRecovery(): Promise<RecoveryState>;
+  revert(request: RecoveryRequest): Promise<BatchResponse>;
+  keep(request: RecoveryRequest): Promise<BatchResponse>;
 }
