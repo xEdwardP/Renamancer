@@ -1,5 +1,5 @@
 import { createStore } from 'zustand/vanilla';
-import type { Api, BatchReport, BatchResponse, Mode, Preview, PreviewRow, RecoveryState, Revision, Rule, Selection, Sort, SortColumn } from '../types.ts';
+import type { Api, BatchReport, BatchResponse, Mode, Preview, PreviewRow, RecoveryState, Revision, Rule, ScreenNotice, Selection, Sort, SortColumn } from '../types.ts';
 
 const defaultForms: Record<Mode, Rule> = {
   episode: { mode: 'episode', season: '1', digits: '2', pattern: '([0-9]+)[^0-9]*$', template: 'S{temporada}E{episodio}{ext}', extension: { kind: 'keep' } },
@@ -44,12 +44,16 @@ type PreviewState = {
   manualNames: Record<string, string>;
   draft: NameDraft | null;
   picking: boolean;
-  notice: string | null;
+  notice: ScreenNotice | null;
+  reviewNotice: ScreenNotice | null;
+  uncertainNotice: ScreenNotice | null;
   advanced: boolean;
   applying: boolean;
   checkingRecovery: boolean;
   recovery: RecoveryState | null;
   report: BatchReport | null;
+  cleanupIssue: string | null;
+  partialWithoutJournal: boolean;
   clearNotice(): void;
   setAdvanced(advanced: boolean): void;
   pickFiles(): Promise<void>;
@@ -76,6 +80,10 @@ export function createPreviewStore(api: Api, debounce = 140) {
     let editRevision = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pendingAction = 0;
+    let revalidation = 0;
+    let uncertainAttempt = 0;
+    let lostAttempt: { lotId: string | null } | null = null;
+    const occupied: ScreenNotice = { key: 'busy', tone: 'info', message: 'Hay otra operación en curso.' };
 
     const locked = () => {
       const { applying, checkingRecovery, recovery, report } = get();
@@ -85,24 +93,67 @@ export function createPreviewStore(api: Api, debounce = 140) {
     function home() {
       clearTimeout(timer);
       ++editRevision;
-      set({ screen: { kind: 'inicio' }, excludedIds: [], manualNames: {}, draft: null, report: null, recovery: null });
+      set({ screen: { kind: 'inicio' }, excludedIds: [], manualNames: {}, draft: null, report: null, recovery: null,
+        reviewNotice: null, cleanupIssue: null, partialWithoutJournal: false, notice: null });
     }
 
     function recoveryState(recovery: RecoveryState) {
-      if (recovery.status === 'noPending') set({ recovery: null });
-      else set({ recovery, report: null });
+      const { report, recovery: previous } = get();
+      const observed = recovery.status === 'noPending' ? recovery.closedReport :
+        recovery.status === 'cleanupPending' ? recovery.report : null;
+      const expected = lostAttempt?.lotId ?? (lostAttempt ? null :
+        report?.lotId ?? (previous && 'lotId' in previous ? previous.lotId : null));
+      const confirmed = observed && expected && observed.lotId === expected ? observed : null;
+      if (confirmed && lostAttempt) {
+        lostAttempt = null;
+        set({ uncertainNotice: null });
+      }
+      if (recovery.status === 'noPending') {
+        if (lostAttempt && report?.batchStatus === 'pending') {
+          home();
+          return;
+        }
+        set({ recovery: null, cleanupIssue: null, report: confirmed ?? report,
+          partialWithoutJournal: !confirmed && report?.batchStatus === 'pending' });
+        return;
+      }
+      const otherLot = 'lotId' in recovery && !!report?.lotId && report.lotId !== recovery.lotId;
+      if (recovery.status === 'pending') {
+        set({ recovery, report: recovery.report, cleanupIssue: null });
+      } else if (recovery.status === 'cleanupPending') {
+        set({ recovery, report: recovery.report ?? (otherLot ? null : report), cleanupIssue: null });
+      } else {
+        set({ recovery });
+      }
     }
 
     function batchReply(response: BatchResponse) {
       if (response.status === 'result') {
         home();
-        set({ report: response.report });
+        if (lostAttempt?.lotId && lostAttempt.lotId === response.report.lotId && response.report.batchStatus !== 'pending') {
+          lostAttempt = null;
+          set({ uncertainNotice: null });
+        }
+        set({ report: response.report, cleanupIssue: response.cleanupIssue });
       }
       if (response.status === 'recoveryRequired' || response.status === 'recoveryChanged') {
-        if (response.recovery.status === 'noPending') home();
-        else recoveryState(response.recovery);
+        if (response.status === 'recoveryRequired') home();
+        recoveryState(response.recovery);
       }
-      if (response.status === 'busy') set({ notice: 'Hay otra operación en curso.' });
+      if (response.status === 'busy') set({ notice: occupied });
+    }
+
+    async function checkJournal() {
+      try { recoveryState(await api.checkRecovery()); }
+      catch { recoveryState({ status: 'unreadable', reason: 'No se pudo consultar el diario.' }); }
+    }
+
+    function markUncertain(lotId: string | null) {
+      if (!lostAttempt) {
+        lostAttempt = { lotId };
+        set({ uncertainNotice: { key: 'uncertain-' + ++uncertainAttempt, tone: 'warning',
+          message: 'No se pudo confirmar el resultado. Comprueba los archivos antes de iniciar otro lote.' } });
+      }
     }
 
     function schedule(selection: Selection) {
@@ -123,6 +174,7 @@ export function createPreviewStore(api: Api, debounce = 140) {
       set({
         screen: { kind: 'edicion', selection, orderedIds, view: { status: 'loading' } },
         draft: draft ? { ...draft, revision } : null,
+        reviewNotice: null,
       });
       // The request also advances the revision if IPC delivers it before the notice.
       void api.notifyRevision(revision).catch(() => {});
@@ -140,11 +192,8 @@ export function createPreviewStore(api: Api, debounce = 140) {
             set({ screen: { kind: 'edicion', selection, orderedIds, view: { status: 'failed', message: 'Hay otra operación en curso.' } } });
             return;
           }
-          const openAdvanced = mode === 'episode' && response.status === 'invalid' &&
-            response.errors.some(({ field }) => field === 'pattern' || field === 'template');
           set({
             screen: { kind: 'edicion', selection, orderedIds: response.rows.map(({ fileId }) => fileId), view: response },
-            advanced: openAdvanced || get().advanced,
           });
         } catch (error) {
           if (current()) {
@@ -175,6 +224,10 @@ export function createPreviewStore(api: Api, debounce = 140) {
       recovery: null,
       report: null,
       notice: null,
+      reviewNotice: null,
+      uncertainNotice: null,
+      cleanupIssue: null,
+      partialWithoutJournal: false,
       clearNotice: () => set({ notice: null }),
       setAdvanced: (advanced) => { if (!locked()) set({ advanced }); },
       async pickFiles() {
@@ -184,13 +237,14 @@ export function createPreviewStore(api: Api, debounce = 140) {
           const result = await api.pickFiles();
           if (result.status === 'replaced') {
             editRevision = 0;
-            set({ excludedIds: [], manualNames: {}, draft: null });
+            lostAttempt = null;
+            set({ excludedIds: [], manualNames: {}, draft: null, uncertainNotice: null });
             schedule(result.selection);
           }
-          if (result.status === 'rejected') set({ notice: result.reason });
-          if (result.status === 'busy') set({ notice: 'Hay otra operación en curso.' });
+          if (result.status === 'rejected') set({ notice: { key: 'selection-rejected', tone: 'error', message: result.reason } });
+          if (result.status === 'busy') set({ notice: occupied });
         } catch (error) {
-          set({ notice: typeof error === 'string' ? error : 'No se pudo abrir el selector de archivos.' });
+          set({ notice: { key: 'picker-failed', tone: 'error', message: typeof error === 'string' ? error : 'No se pudo abrir el selector de archivos.' } });
         } finally {
           set({ picking: false });
         }
@@ -272,19 +326,18 @@ export function createPreviewStore(api: Api, debounce = 140) {
               response.preview.selectionRevision === selectionRevision && response.preview.editRevision === revision) {
             const preview = response.preview;
             set({ screen: { ...screen, orderedIds: preview.rows.map((row) => row.fileId), view: preview },
-              notice: 'La vista previa cambió. Revísala antes de confirmar de nuevo.' });
+              reviewNotice: { key: 'preview-' + ++revalidation, tone: 'warning', message: 'La vista previa cambió. Revísala antes de confirmar de nuevo.' } });
           } else if (response.status === 'staleConfirmation') {
             set({ screen: { ...screen, view: { ...screen.view, confirmationId: null } },
-              notice: 'La confirmación venció. Vuelve a calcular la vista previa.' });
+              reviewNotice: { key: 'confirmation-expired', tone: 'warning', message: 'La confirmación venció. Vuelve a calcular la vista previa.' } });
           } else {
             batchReply(response);
           }
         } catch {
           if (attempt !== pendingAction) return;
           home();
-          set({ notice: 'No se pudo confirmar el resultado. Comprueba los archivos antes de iniciar otro lote.' });
-          try { recoveryState(await api.checkRecovery()); }
-          catch { set({ recovery: { status: 'unreadable', reason: 'No se pudo consultar el diario. Vuelve a comprobarlo.' } }); }
+          markUncertain(null);
+          await checkJournal();
         } finally {
           if (attempt === pendingAction) set({ applying: false });
         }
@@ -301,17 +354,18 @@ export function createPreviewStore(api: Api, debounce = 140) {
           if (editRevision !== ignored || get().screen.kind !== 'edicion') return;
           if (response.status === 'busy') {
             const view = screen.view.status === 'loading' ? { status: 'rejected' as const } : screen.view;
-            set({ screen: { ...screen, view }, notice: 'Hay otra operación en curso.' });
+            set({ screen: { ...screen, view }, notice: occupied });
+          } else if (response.status === 'rejected') {
+            set({ reviewNotice: null });
           }
         } catch {
-          if (editRevision === ignored) set({ notice: 'No se pudo confirmar el rechazo. Vuelve a calcular la vista previa.' });
+          if (editRevision === ignored) set({ notice: {key: 'reject-failed', tone: 'error', message: 'No se pudo confirmar el rechazo. Vuelve a calcular la vista previa.'} });
         }
       },
       async consultRecovery() {
         if (get().applying || get().checkingRecovery || get().picking) return;
         set({ checkingRecovery: true });
-        try { recoveryState(await api.checkRecovery()); }
-        catch { set({ recovery: { status: 'unreadable', reason: 'No se pudo consultar el diario.' } }); }
+        try { await checkJournal(); }
         finally { set({ checkingRecovery: false }); }
       },
       async resolveRecovery(keep) {
@@ -322,10 +376,11 @@ export function createPreviewStore(api: Api, debounce = 140) {
           const response = keep
             ? await api.keep({ lotId: recovery.lotId, observedPosition: recovery.observedPosition, recoveryToken: recovery.recoveryToken })
             : await api.revert({ lotId: recovery.lotId });
-          batchReply(response);
+          if (response.status === 'busy') recoveryState({ status: 'busy' });
+          else batchReply(response);
         } catch {
-          try { recoveryState(await api.checkRecovery()); }
-          catch { set({ recovery: { status: 'unreadable', reason: 'No se pudo consultar el diario. Vuelve a comprobarlo.' } }); }
+          markUncertain(recovery.lotId);
+          await checkJournal();
         } finally { set({ applying: false }); }
       },
       goHome: home,

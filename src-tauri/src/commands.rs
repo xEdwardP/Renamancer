@@ -12,7 +12,7 @@ use renombrador_core::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{io, path::Path};
 use tauri::{AppHandle, Manager, Runtime, State, WebviewWindow, async_runtime::spawn_blocking};
 use tauri_plugin_dialog::DialogExt;
 
@@ -93,7 +93,9 @@ pub struct RecoveryRequest {
     rename_all_fields = "camelCase"
 )]
 pub enum Recovery {
-    NoPending,
+    NoPending {
+        closed_report: Option<Report>,
+    },
     Busy {
         operation: Operation,
     },
@@ -111,6 +113,7 @@ pub enum Recovery {
     CleanupPending {
         lot_id: String,
         reason: String,
+        report: Option<Report>,
     },
 }
 
@@ -138,6 +141,7 @@ pub enum BatchResponse {
     },
     Result {
         report: Report,
+        cleanup_issue: Option<String>,
     },
 }
 
@@ -180,7 +184,7 @@ pub async fn apply_batch<R: Runtime>(
             Err(error) => return Err(error.to_string()),
         };
         let recovery = current_recovery(&mut journal);
-        if !matches!(recovery, Recovery::NoPending) {
+        if !matches!(recovery, Recovery::NoPending { .. }) {
             return Ok(BatchResponse::RecoveryRequired { recovery });
         }
         let preview = calculate_preview(
@@ -197,7 +201,7 @@ pub async fn apply_batch<R: Runtime>(
         }
         let location = confirmation.selection.location();
         let opened = NativeBatch::reopen(&location);
-        let report = match opened.and_then(|folder| {
+        let outcome = match opened.and_then(|folder| {
             let batch = Batch::prepare(
                 location,
                 &plan,
@@ -207,11 +211,14 @@ pub async fn apply_batch<R: Runtime>(
             journal.publish(&batch)?;
             Ok(apply::execute(&batch, &mut journal, &folder))
         }) {
-            Ok(report) => report,
-            Err(error) => Report::preparation_failed(&plan, error),
+            Ok(outcome) => outcome,
+            Err(error) => Report::preparation_failed(&plan, error).into(),
         };
         state.invalidate_selection();
-        Ok(BatchResponse::Result { report })
+        Ok(BatchResponse::Result {
+            report: outcome.report,
+            cleanup_issue: outcome.cleanup_issue,
+        })
     })
     .await
     .map_err(|error| error.to_string())?
@@ -282,7 +289,7 @@ async fn recover(
     spawn_blocking(move || {
         let _reservation = reservation;
         let response = recover_locked(&data, request, keep);
-        if matches!(&response, BatchResponse::Result { report } if report.batch_status != BatchStatus::Pending) {
+        if matches!(&response, BatchResponse::Result { report, .. } if report.batch_status != BatchStatus::Pending) {
             state.invalidate_selection();
         }
         response
@@ -309,7 +316,11 @@ fn recover_locked(data: &Path, request: RecoveryRequest, keep: bool) -> BatchRes
     };
     let mut pending = match journal.load() {
         Ok(Some(pending)) => pending,
-        Ok(None) => return changed(Recovery::NoPending),
+        Ok(None) => {
+            return changed(Recovery::NoPending {
+                closed_report: None,
+            });
+        }
         Err(error) => {
             return changed(Recovery::Unreadable {
                 reason: error.to_string(),
@@ -335,39 +346,146 @@ fn recover_locked(data: &Path, request: RecoveryRequest, keep: bool) -> BatchRes
             return changed(observed);
         }
     }
-    let report = if keep {
+    let outcome = if keep {
         apply::keep(&pending.batch, &mut pending.progress, &mut journal, &folder)
     } else {
         apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder)
     };
-    BatchResponse::Result { report }
+    BatchResponse::Result {
+        report: outcome.report,
+        cleanup_issue: outcome.cleanup_issue,
+    }
+}
+
+fn settle_closed<Journal, Guards>(
+    journal: &mut Journal,
+    lot_id: String,
+    report: Report,
+    protect: impl FnOnce() -> io::Result<Guards>,
+    sync: impl FnOnce(&Journal) -> io::Result<()>,
+    remove: impl FnOnce(&mut Journal) -> io::Result<()>,
+) -> Recovery {
+    let _guards = match protect().and_then(|guards| {
+        sync(journal)?;
+        Ok(guards)
+    }) {
+        Ok(guards) => guards,
+        Err(error) => {
+            return Recovery::CleanupPending {
+                lot_id,
+                reason: error.to_string(),
+                report: None,
+            };
+        }
+    };
+    match remove(journal) {
+        Ok(()) => Recovery::NoPending {
+            closed_report: Some(report),
+        },
+        Err(error) => Recovery::CleanupPending {
+            lot_id,
+            reason: error.to_string(),
+            report: Some(report),
+        },
+    }
 }
 
 fn current_recovery(journal: &mut LockedJournal) -> Recovery {
     match journal.load() {
-        Ok(Some(pending)) if pending.progress.closed.is_some() => {
-            match NativeBatch::reopen(&pending.batch.folder).and_then(|folder| {
-                let _guards = apply::protect_closed(&pending.batch, &pending.progress, &folder)?;
-                journal.sync_pending()?;
-                journal.remove()
-            }) {
-                Ok(()) => Recovery::NoPending,
-                Err(error) => Recovery::CleanupPending {
-                    lot_id: pending.batch.lot_id,
+        Ok(Some(pending)) => {
+            if let Some(report) = &pending.progress.closed {
+                return settle_closed(
+                    journal,
+                    pending.batch.lot_id.clone(),
+                    report.clone(),
+                    || {
+                        let folder = NativeBatch::reopen(&pending.batch.folder)?;
+                        let guards =
+                            apply::protect_closed(&pending.batch, &pending.progress, &folder)?;
+                        Ok((folder, guards))
+                    },
+                    LockedJournal::sync_pending,
+                    BatchJournal::remove,
+                );
+            }
+            match NativeBatch::reopen(&pending.batch.folder) {
+                Ok(folder) => pending_recovery(&pending, &folder),
+                Err(error) => Recovery::Unreadable {
                     reason: error.to_string(),
                 },
             }
         }
-        Ok(Some(pending)) => match NativeBatch::reopen(&pending.batch.folder) {
-            Ok(folder) => pending_recovery(&pending, &folder),
-            Err(error) => Recovery::Unreadable {
-                reason: error.to_string(),
-            },
+        Ok(None) => Recovery::NoPending {
+            closed_report: None,
         },
-        Ok(None) => Recovery::NoPending,
         Err(error) => Recovery::Unreadable {
             reason: error.to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_a_verified_and_synchronized_close_can_supply_a_report() {
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        for point in ["protection", "sync", "remove", "none"] {
+            let held = Cell::new(false);
+            let report = Report {
+                lot_id: Some("lot-a".into()),
+                batch_status: BatchStatus::Reverted,
+                incident: None,
+                rows: vec![],
+            };
+            let outcome = settle_closed(
+                &mut (),
+                "lot-a".into(),
+                report,
+                || {
+                    if point == "protection" {
+                        return Err(io::Error::other(point));
+                    }
+                    held.set(true);
+                    Ok(Guard(&held))
+                },
+                |_| {
+                    assert!(held.get());
+                    if point == "sync" {
+                        Err(io::Error::other(point))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| {
+                    assert!(held.get());
+                    if point == "remove" {
+                        Err(io::Error::other(point))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(!held.get());
+            let json = serde_json::to_value(outcome).unwrap();
+            if point == "none" {
+                assert_eq!(json["status"], "noPending");
+                assert_eq!(json["closedReport"]["lotId"], "lot-a");
+            } else {
+                assert_eq!(json["status"], "cleanupPending");
+                assert_eq!(json["lotId"], "lot-a");
+                assert_eq!(json["reason"], point);
+                assert_eq!(json["report"].is_object(), point == "remove");
+            }
+        }
     }
 }
 

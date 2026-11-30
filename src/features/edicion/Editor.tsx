@@ -1,10 +1,11 @@
-import { AlertTriangle, ArrowDown, ArrowUp, Check, CircleMinus, Eye, Minus } from 'lucide-react';
-import { useLayoutEffect, useRef } from 'react';
+import { AlertTriangle, ArrowDown, ArrowUp, Check, CircleMinus, Eye, Minus, PanelRight, RotateCw, X } from 'lucide-react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { checkedDraft } from '../../store/preview';
 import type { EditorScreen, NameDraft } from '../../store/preview';
 import type { Mode, RowStatus, Rule, Sort, SortColumn } from '../../types';
 import { NameEditor } from './NameEditor';
 import { RulePanel } from './RulePanel';
+import { Notice } from '../../components/Notice';
 
 type Props = {
   screen: EditorScreen;
@@ -72,6 +73,31 @@ export function Editor({
   const includeAll = useRef<HTMLInputElement>(null);
   const table = useRef<HTMLTableSectionElement>(null);
   const previousDraft = useRef<{ id: string; selection: number } | null>(null);
+  const workspace = useRef<HTMLDivElement>(null);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const applyButton = useRef<HTMLButtonElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const revealButton = useRef<HTMLButtonElement>(null);
+  const confirmedView = useRef<typeof view | null>(null);
+  const [ruleOpen, setRuleOpen] = useState(true);
+  const [focusField, setFocusField] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!focusField) return;
+    workspace.current?.querySelector<HTMLElement>('#' + CSS.escape(focusField))?.focus();
+    setFocusField(null);
+  }, [focusField, ruleOpen, advanced]);
+  useLayoutEffect(() => {
+    const previous = confirmedView.current;
+    if (applying || !previous) return;
+    confirmedView.current = null;
+    const active = document.activeElement;
+    const apply = applyButton.current;
+    if (active !== document.body && active !== apply) return;
+    const target = previous === view && apply && !apply.disabled
+      ? apply
+      : revealButton.current ?? retryButton.current ?? previewHeading.current;
+    target?.focus();
+  }, [applying, view]);
   const mixed = excluded.size > 0 && excluded.size < selection.files.length;
   useLayoutEffect(() => {
     if (includeAll.current) includeAll.current.indeterminate = mixed;
@@ -93,14 +119,23 @@ export function Editor({
     else onFocusSelect();
   }, [draft, selection.revision, onFocusSelect]);
   const errors = view.status === 'invalid' ? view.errors : [];
+  const advancedError = (field: string) => rule.mode === 'episode' && (field === 'pattern' || field === 'template');
+  const hasHiddenError = errors.some(({ field }) => !ruleOpen || (!advanced && advancedError(field)));
+  function revealError() {
+    const fields = workspace.current?.querySelectorAll<HTMLInputElement>('#rule-panel input[aria-invalid="true"]');
+    const first = Array.from(fields ?? []).find(({ id }) => !ruleOpen || (!advanced && advancedError(id)));
+    if (!first) return;
+    setRuleOpen(true);
+    if (advancedError(first.id)) onAdvanced(true);
+    setFocusField(first.id);
+  }
   const needsDistinctNames = rows.some(({ reason }) => reason === 'No se pudo verificar que los destinos propuestos sean distintos.');
   const count = (status: RowStatus) => rows.filter((row) => row.status === status).length;
   const summary = applying ? 'Comprobando y aplicando el lote…' :
     view.status === 'loading' ? 'Calculando vista previa…' :
     view.status === 'rejected' ? 'Vista previa descartada' :
     view.status === 'invalid' ? 'Corrige la regla para ver la vista previa' :
-    view.status === 'failed' ? view.message :
-    view.status === 'folderFailure' ? view.reason :
+    view.status === 'failed' || view.status === 'folderFailure' ? 'Vista previa no disponible' :
     [
       count('ready') + ' listos',
       count('unchanged') + ' sin cambios',
@@ -119,12 +154,21 @@ export function Editor({
 
   return (
     <>
-      <div className="editor" inert={applying}>
+      <div ref={workspace} className={ruleOpen ? 'editor' : 'editor editor-wide'} inert={applying}>
         <section className="panel preview" aria-labelledby="preview-title">
           <header className="panel-heading">
-            <h1 id="preview-title"><Eye size={22} aria-hidden="true" />Vista previa</h1>
-            <p>Los archivos permanecen intactos</p>
+            <h1 ref={previewHeading} tabIndex={-1} id="preview-title"><Eye size={22} aria-hidden="true" />Vista previa</h1>
+            <button className="select rule-toggle" type="button" aria-expanded={ruleOpen} aria-controls="rule-panel"
+              onClick={() => setRuleOpen(!ruleOpen)}>
+              <PanelRight size={16} aria-hidden="true" />{ruleOpen ? 'Plegar regla' : 'Mostrar regla'}
+            </button>
           </header>
+          {(view.status === 'failed' || view.status === 'folderFailure') && <div className="preview-message">
+            <Notice tone="error">{view.status === 'failed' ? view.message : view.reason}</Notice>
+          </div>}
+          {hasHiddenError && <div className="preview-message"><Notice tone="error" announce={false}>
+            Hay un campo por corregir en la regla. <button ref={revealButton} type="button" onClick={revealError}>Ir al campo con error</button>
+          </Notice></div>}
           <div className="table-scroll" tabIndex={0} role="region" aria-label="Archivos seleccionados y nombres propuestos">
             <table>
               <thead>
@@ -185,7 +229,7 @@ export function Editor({
             </table>
           </div>
         </section>
-        <RulePanel rule={rule} errors={errors} advanced={advanced} onAdvanced={onAdvanced} onMode={onMode} onEdit={onEdit} />
+        <RulePanel rule={rule} errors={errors} advanced={advanced} hidden={!ruleOpen} onAdvanced={onAdvanced} onMode={onMode} onEdit={onEdit} />
       </div>
       <footer className="panel summary">
         <div>
@@ -198,12 +242,17 @@ export function Editor({
         </div>
         <div className="batch-actions">
           {!draft && (retry || (view.status === 'ready' && !view.confirmationId)) &&
-            <button className="select" disabled={applying} onClick={onRetry}>
+            <button ref={retryButton} className="select" disabled={applying} onClick={onRetry}>
+              <RotateCw size={16} aria-hidden="true" />
               {retry && view.status !== 'rejected' ? 'Reintentar' : 'Recalcular'}
             </button>}
-          <button className="select" onClick={onReject} disabled={!!draft || applying || picking || view.status === 'rejected'}>Rechazar</button>
-          <button className="select primary" onClick={onApply}
+          <button className="select" onClick={onReject} disabled={!!draft || applying || picking || view.status === 'rejected'}><X size={16} aria-hidden="true" />Rechazar</button>
+          <button ref={applyButton} className="select primary" onClick={() => {
+            if (document.activeElement === applyButton.current) confirmedView.current = view;
+            onApply();
+          }}
             disabled={!!draft || applying || picking || view.status !== 'ready' || !view.confirmationId || !count('ready')}>
+            <Check size={17} aria-hidden="true" />
             {count('ready') ? `Aceptar y renombrar ${count('ready')} ${count('ready') === 1 ? 'archivo' : 'archivos'}` : 'Aceptar y renombrar'}
           </button>
         </div>

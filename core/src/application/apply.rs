@@ -613,7 +613,26 @@ fn run_step(
     Ok(result)
 }
 
-pub fn execute(batch: &Batch, journal: &mut impl BatchJournal, fs: &impl WriteFolder) -> Report {
+#[derive(Debug)]
+pub struct ExecutionOutcome {
+    pub report: Report,
+    pub cleanup_issue: Option<String>,
+}
+
+impl From<Report> for ExecutionOutcome {
+    fn from(report: Report) -> Self {
+        Self {
+            report,
+            cleanup_issue: None,
+        }
+    }
+}
+
+pub fn execute(
+    batch: &Batch,
+    journal: &mut impl BatchJournal,
+    fs: &impl WriteFolder,
+) -> ExecutionOutcome {
     let mut progress = Progress::default();
     for step in 0..batch.steps.len() {
         match run_step(batch, &mut progress, journal, fs, step, Direction::Forward) {
@@ -628,7 +647,7 @@ pub fn execute(batch: &Batch, journal: &mut impl BatchJournal, fs: &impl WriteFo
                 );
             }
             Err(incident) => {
-                return report(batch, &progress, fs, BatchStatus::Pending, Some(incident));
+                return report(batch, &progress, fs, BatchStatus::Pending, Some(incident)).into();
             }
         }
     }
@@ -681,7 +700,7 @@ pub fn revert(
     progress: &mut Progress,
     journal: &mut impl BatchJournal,
     fs: &impl WriteFolder,
-) -> Report {
+) -> ExecutionOutcome {
     if let Err(error) = reconcile(batch, progress, journal, fs) {
         return report(
             batch,
@@ -689,7 +708,8 @@ pub fn revert(
             fs,
             BatchStatus::Pending,
             Some(Incident::new(IncidentPhase::Journal, error)),
-        );
+        )
+        .into();
     }
     reverse(batch, progress, journal, fs, None)
 }
@@ -700,7 +720,7 @@ fn reverse(
     journal: &mut impl BatchJournal,
     fs: &impl WriteFolder,
     mut incident: Option<Incident>,
-) -> Report {
+) -> ExecutionOutcome {
     let mut blocked = HashSet::new();
     for &index in progress.unclear.keys() {
         let step = &batch.steps[index];
@@ -725,12 +745,12 @@ fn reverse(
                 blocked.extend([from, to]);
             }
             Err(incident) => {
-                return report(batch, progress, fs, BatchStatus::Pending, Some(incident));
+                return report(batch, progress, fs, BatchStatus::Pending, Some(incident)).into();
             }
         }
     }
     if !blocked.is_empty() {
-        return report(batch, progress, fs, BatchStatus::Pending, incident);
+        return report(batch, progress, fs, BatchStatus::Pending, incident).into();
     }
     finish(
         batch,
@@ -821,7 +841,7 @@ pub fn keep(
     progress: &mut Progress,
     journal: &mut impl BatchJournal,
     fs: &impl WriteFolder,
-) -> Report {
+) -> ExecutionOutcome {
     if !can_keep(batch, progress, fs) {
         return report(
             batch,
@@ -832,7 +852,8 @@ pub fn keep(
                 IncidentPhase::Verification,
                 "El lote aún requiere comprobación o reversión.",
             )),
-        );
+        )
+        .into();
     }
     finish(batch, progress, journal, fs, BatchStatus::Kept, None)
 }
@@ -844,7 +865,7 @@ fn finish(
     fs: &impl WriteFolder,
     status: BatchStatus,
     incident: Option<Incident>,
-) -> Report {
+) -> ExecutionOutcome {
     let expected = locations(batch, progress)
         .into_iter()
         .zip(&batch.entries)
@@ -863,7 +884,8 @@ fn finish(
                 fs,
                 BatchStatus::Pending,
                 Some(Incident::new(IncidentPhase::Verification, error)),
-            );
+            )
+            .into();
         }
     };
     if let Err(error) = verify_temporaries(batch, fs) {
@@ -873,7 +895,8 @@ fn finish(
             fs,
             BatchStatus::Pending,
             Some(Incident::new(IncidentPhase::Verification, error)),
-        );
+        )
+        .into();
     }
     let result = report(batch, progress, fs, status, incident);
     if let Err(error) = progress.record(
@@ -889,18 +912,17 @@ fn finish(
             fs,
             BatchStatus::Pending,
             Some(Incident::new(IncidentPhase::Journal, error)),
-        );
+        )
+        .into();
     }
-    let mut result = result;
-    if let Err(error) = journal.remove() {
-        result.incident.get_or_insert_with(|| {
-            Incident::new(
-                IncidentPhase::Cleanup,
-                format!("El lote se resolvió. Queda pendiente retirar el diario: {error}"),
-            )
-        });
+    let cleanup_issue = journal
+        .remove()
+        .err()
+        .map(|error| format!("El lote se resolvió. Queda pendiente retirar el diario: {error}"));
+    ExecutionOutcome {
+        report: result,
+        cleanup_issue,
     }
-    result
 }
 
 fn report(

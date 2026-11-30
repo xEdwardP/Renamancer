@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Api, NameEdit, PickResult, PreviewRequest, Revision, Rule } from '../types.ts';
+import type { Api, BatchReport, NameEdit, PickResult, PreviewRequest, RecoveryState, Revision, Rule } from '../types.ts';
 import { createPreviewStore } from './preview.ts';
 
 type Response = Awaited<ReturnType<Api['preview']>>;
@@ -19,7 +19,7 @@ function fixture(overrides: Partial<Api> = {}) {
     async notifyRevision(revision) { notices.push(revision); },
     async apply() { return { status: 'staleConfirmation' }; },
     async reject() { return { status: 'rejected' }; },
-    async checkRecovery() { return { status: 'noPending' }; },
+    async checkRecovery() { return { status: 'noPending', closedReport: null }; },
     async revert() { return { status: 'busy' }; },
     async keep() { return { status: 'busy' }; },
     preview(input) {
@@ -84,7 +84,7 @@ test('a lost apply response checks recovery and never repeats the confirmation',
   let checked = 0;
   const app = fixture({
     async apply() { applied += 1; throw new Error('IPC cerrado'); },
-    async checkRecovery() { checked += 1; return { status: 'noPending' }; },
+    async checkRecovery() { checked += 1; return { status: 'noPending', closedReport: null }; },
   });
   await app.select(1, 'video.1.mp4');
   const preview = await app.next();
@@ -95,7 +95,120 @@ test('a lost apply response checks recovery and never repeats the confirmation',
   assert.equal(applied, 1);
   assert.equal(checked, 1);
   assert.equal(app.store.getState().screen.kind, 'inicio');
-  assert.match(app.store.getState().notice ?? '', /No se pudo confirmar/);
+  assert.match(app.store.getState().uncertainNotice?.message ?? '', /No se pudo confirmar/);
+});
+
+test('revalidation notices survive busy and distinguish accepted responses with the same revisions', async () => {
+  let attempts = 0;
+  const app = fixture({
+    async apply(request) {
+      attempts++;
+      if (attempts === 2) return { status: 'busy' };
+      if (attempts === 3) return { status: 'previewChanged', preview: {
+        ...request, status: 'invalid', rows: [], errors: [{ field: 'pattern', message: 'Patrón incorrecto' }],
+      } };
+      return { status: 'previewChanged', preview: {
+        ...ready(request, 'S01E01.mp4'), confirmationId: 'updated',
+      } };
+    },
+  });
+  await app.select(1, 'video.1.mp4');
+  const request = await app.next();
+  request.complete({ ...ready(request, 'S01E01.mp4'), confirmationId: 'start' });
+  await Promise.resolve();
+  await app.store.getState().apply();
+  const first = app.store.getState().reviewNotice;
+  assert.ok(first);
+  await app.store.getState().apply();
+  assert.equal(app.store.getState().reviewNotice, first);
+  assert.equal(app.store.getState().notice?.tone, 'info');
+  await app.store.getState().apply();
+  assert.notEqual(app.store.getState().reviewNotice?.key, first.key);
+  assert.equal(app.screen().view.status, 'invalid');
+  assert.equal(app.store.getState().advanced, false);
+});
+
+function batchReport(lotId: string, batchStatus: BatchReport['batchStatus']): BatchReport {
+  return { lotId, batchStatus, incident: null, rows: [] };
+}
+
+function pendingLot(lotId: string): RecoveryState {
+  return { status: 'pending', lotId, observedPosition: '1', recoveryToken: 'token',
+    canRevert: true, canKeep: true, report: batchReport(lotId, 'pending') };
+}
+
+for (const keep of [false, true]) {
+  test(`a busy ${keep ? 'keep' : 'revert'} requires a fresh recovery check before either action`, async () => {
+    const pending = pendingLot('lot-a');
+    const checked = { ...pending, canRevert: false, canKeep: true };
+    let checks = 0;
+    let writes = 0;
+    const blocked = async () => {
+      writes++;
+      return { status: 'busy' } as const;
+    };
+    const app = fixture({
+      async checkRecovery() { return checks++ === 0 ? pending : checked; },
+      revert: blocked,
+      keep: blocked,
+    });
+    await app.store.getState().consultRecovery();
+    await app.store.getState().resolveRecovery(keep);
+    assert.equal(app.store.getState().recovery?.status, 'busy');
+    assert.equal(app.store.getState().report?.lotId, 'lot-a');
+    await app.store.getState().resolveRecovery(true);
+    await app.store.getState().resolveRecovery(false);
+    assert.equal(writes, 1);
+    await app.store.getState().consultRecovery();
+    assert.deepEqual(app.store.getState().recovery, checked);
+  });
+}
+
+test('a lost revert response shows the verified lot outcome and retains it after journal cleanup', async () => {
+  const kept = batchReport('lot-a', 'kept');
+  const checks: RecoveryState[] = [pendingLot('lot-a'), { status: 'busy' },
+    { status: 'cleanupPending', lotId: 'lot-a', reason: 'Retiro pendiente.', report: kept },
+    { status: 'noPending', closedReport: null }];
+  let reverts = 0;
+  const app = fixture({
+    async checkRecovery() { return checks.shift()!; },
+    async revert() { reverts++; throw new Error('IPC cerrado'); },
+  });
+  await app.store.getState().consultRecovery();
+  await app.store.getState().resolveRecovery(false);
+  assert.equal(app.store.getState().recovery?.status, 'busy');
+  assert.ok(app.store.getState().uncertainNotice);
+  await app.store.getState().consultRecovery();
+  assert.equal(app.store.getState().report, kept);
+  assert.equal(app.store.getState().uncertainNotice, null);
+  await app.store.getState().consultRecovery();
+  assert.equal(app.store.getState().report, kept);
+  assert.equal(app.store.getState().recovery, null);
+  assert.equal(reverts, 1);
+});
+
+test('a different closed lot does not confirm a lost keep response', async () => {
+  const checks: RecoveryState[] = [pendingLot('lot-a'), { status: 'unreadable', reason: 'Error de lectura.' },
+    { status: 'noPending', closedReport: batchReport('lot-b', 'kept') }];
+  let keeps = 0;
+  const app = fixture({
+    async checkRecovery() { return checks.shift()!; },
+    async keep() { keeps++; throw new Error('IPC cerrado'); },
+  });
+  await app.store.getState().consultRecovery();
+  await app.store.getState().resolveRecovery(true);
+  await app.store.getState().consultRecovery();
+  assert.equal(app.store.getState().report, null);
+  assert.ok(app.store.getState().uncertainNotice);
+  await app.store.getState().pickFiles(); // Cancelled.
+  app.selections.push({ status: 'rejected', reason: 'Carpetas distintas.' });
+  await app.store.getState().pickFiles();
+  assert.ok(app.store.getState().uncertainNotice);
+  await app.select(3, 'video.1.mp4');
+  const request = await app.next();
+  request.complete(ready(request, 'S01E01.mp4'));
+  assert.equal(app.store.getState().uncertainNotice, null);
+  assert.equal(keeps, 1);
 });
 
 function ready({ selectionRevision, editRevision }: Revision, name: string, nameEdit: NameEdit | null = null): Extract<Response, { status: 'ready' }> {
@@ -120,7 +233,7 @@ test('cancellation and rejection preserve the active batch and results', async (
   app.selections.push({ status: 'rejected', reason: 'Carpetas distintas.' });
   await app.store.getState().pickFiles();
   assert.equal(app.screen(), before);
-  assert.equal(app.store.getState().notice, 'Carpetas distintas.');
+  assert.equal(app.store.getState().notice?.message, 'Carpetas distintas.');
 });
 
 test('switching modes preserves edits and extensions, and a new batch clears exclusions only', async () => {

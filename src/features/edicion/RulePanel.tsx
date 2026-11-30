@@ -12,12 +12,13 @@ type Props = {
   rule: Rule;
   errors: FieldError[];
   advanced: boolean;
+  hidden: boolean;
   onAdvanced(visible: boolean): void;
   onMode(mode: Mode): void;
   onEdit(rule: Rule): void;
 };
 
-export function RulePanel({ rule, errors, advanced, onAdvanced, onMode, onEdit }: Props) {
+export function RulePanel({ rule, errors, advanced, hidden, onAdvanced, onMode, onEdit }: Props) {
   function field(key: string, label: string, value: string, change: (value: string) => void, help?: string) {
     const error = errors.find(({ field }) => field === key)?.message;
     const numeric = ['season', 'digits', 'start', 'step', 'width'].includes(key);
@@ -34,7 +35,7 @@ export function RulePanel({ rule, errors, advanced, onAdvanced, onMode, onEdit }
   }
 
   return (
-    <aside className="panel rule" aria-labelledby="rule-title">
+    <aside id="rule-panel" className="panel rule" hidden={hidden} aria-labelledby="rule-title">
       <h2 id="rule-title">Regla</h2>
       <div className="mode-switch" role="group" aria-label="Modo de renombrado">
         {modes.map(({ value, label }) => (

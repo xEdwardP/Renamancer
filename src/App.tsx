@@ -1,4 +1,4 @@
-import { FilePlus2, ListRestart, X } from 'lucide-react';
+import { FilePlus2, ListRestart } from 'lucide-react';
 import { useCallback, useEffect, useRef } from 'react';
 import { useStore } from 'zustand';
 import { desktopApi } from './api/desktop';
@@ -7,16 +7,18 @@ import { Editor } from './features/edicion/Editor';
 import { BatchResult } from './features/resultado/BatchResult';
 import { Recovery } from './features/recuperacion/Recovery';
 import { createPreviewStore } from './store/preview';
+import { Notice } from './components/Notice';
 
 type Store = ReturnType<typeof createPreviewStore>;
 const desktopStore = createPreviewStore(desktopApi);
 
 export function App({ store = desktopStore }: { store?: Store }) {
   const {
-    screen, mode, forms, sort, excludedIds, manualNames, draft, picking, notice, advanced,
+    screen, mode, forms, sort, excludedIds, manualNames, draft, picking, notice, reviewNotice, uncertainNotice, advanced,
     pickFiles, clearNotice, edit, setMode, setAdvanced, sortBy, toggleFile, toggleAll, retry,
     openNameEditor, editName, saveName, cancelName, restoreName,
-    applying, checkingRecovery, recovery, report, apply, reject, consultRecovery, resolveRecovery, goHome,
+    applying, checkingRecovery, recovery, report, cleanupIssue, partialWithoutJournal,
+    apply, reject, consultRecovery, resolveRecovery, goHome,
   } = useStore(store);
   useEffect(() => { void store.getState().consultRecovery(); }, [store]);
   const selectRef = useRef<HTMLButtonElement>(null);
@@ -35,16 +37,16 @@ export function App({ store = desktopStore }: { store?: Store }) {
       {!recovery && !report && screen.kind === 'edicion' && (
         <div className="panel toolbar">{select}<p><strong>{count}</strong> {count === 1 ? 'archivo seleccionado' : 'archivos seleccionados'}</p></div>
       )}
-      {notice && (
-        <div className="notice" role="alert">
-          {notice}<button aria-label="Cerrar aviso" onClick={clearNotice}><X size={18} aria-hidden="true" /></button>
-        </div>
-      )}
-      {recovery ? <Recovery recovery={recovery} busy={checkingRecovery || applying} onCheck={consultRecovery} onResolve={resolveRecovery} />
-        : checkingRecovery ? <p className="panel batch-panel" role="status">Comprobando el diario…</p>
-        : report ? <BatchResult report={report} onHome={goHome} onRecover={consultRecovery} />
+      {uncertainNotice && <Notice key={uncertainNotice.key} tone={uncertainNotice.tone}>{uncertainNotice.message}</Notice>}
+      {reviewNotice && <Notice key={reviewNotice.key} tone={reviewNotice.tone}>{reviewNotice.message}</Notice>}
+      {notice && <Notice key={notice.key} tone={notice.tone} onClose={clearNotice}>{notice.message}</Notice>}
+      {recovery ? <Recovery recovery={recovery} previousReport={report} cleanupIssue={cleanupIssue} busy={checkingRecovery || applying}
+          onCheck={consultRecovery} onResolve={resolveRecovery} />
+        : report ? <BatchResult report={report} cleanupIssue={cleanupIssue} checking={checkingRecovery}
+          partialWithoutJournal={partialWithoutJournal} onHome={goHome} onRecover={consultRecovery} />
+        : checkingRecovery ? <Notice tone="info">Comprobando el diario…</Notice>
         : screen.kind === 'inicio' ? <Home select={select} /> : (
-        <Editor screen={screen} rule={forms[mode]} sort={sort} excludedIds={excludedIds}
+        <Editor key={screen.selection.revision} screen={screen} rule={forms[mode]} sort={sort} excludedIds={excludedIds}
           manualNames={manualNames} draft={draft} advanced={advanced} onFocusSelect={focusSelect}
           onAdvanced={setAdvanced} onMode={setMode} onEdit={edit} onSort={sortBy}
           onToggleFile={toggleFile} onToggleAll={toggleAll} onOpenName={openNameEditor}

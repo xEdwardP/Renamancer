@@ -57,6 +57,94 @@ fn make_batch(directory: &Path, renames: &[(&str, &str, MoveKind)]) -> (Batch, N
 }
 
 #[test]
+fn a_failed_cleanup_keeps_the_reversal_incident_and_the_v1_close() {
+    struct FailedRemoval<'a>(&'a mut LockedJournal);
+    impl BatchJournal for FailedRemoval<'_> {
+        fn record(&mut self, event: &Event) -> io::Result<()> {
+            self.0.record(event)
+        }
+        fn remove(&mut self) -> io::Result<()> {
+            Err(io::Error::other("Retiro simulado"))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("orig.txt"), b"original").unwrap();
+    let (batch, folder) = make_batch(
+        directory.path(),
+        &[("orig.txt", "final.txt", MoveKind::Free)],
+    );
+    let mut journal = LockedJournal::acquire(data.path()).unwrap().unwrap();
+    journal.publish(&batch).unwrap();
+    fs::write(directory.path().join("final.txt"), b"ajeno").unwrap();
+    let outcome = apply::execute(&batch, &mut FailedRemoval(&mut journal), &folder);
+    assert_eq!(outcome.report.batch_status, BatchStatus::Reverted);
+    assert!(matches!(
+        outcome.report.incident.as_ref().unwrap().phase,
+        apply::IncidentPhase::Forward
+    ));
+    assert!(
+        outcome
+            .cleanup_issue
+            .as_deref()
+            .unwrap()
+            .contains("Retiro simulado")
+    );
+    let pending = journal.load().unwrap().unwrap();
+    let closed = pending.progress.closed.unwrap();
+    assert_eq!(closed.batch_status, BatchStatus::Reverted);
+    assert!(matches!(
+        closed.incident.unwrap().phase,
+        apply::IncidentPhase::Forward
+    ));
+    assert_eq!(
+        fs::read(directory.path().join("orig.txt")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(directory.path().join("final.txt")).unwrap(),
+        b"ajeno"
+    );
+}
+
+#[test]
+fn an_existing_v1_close_can_be_verified_and_removed() {
+    use io::Write;
+
+    let directory = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("orig.txt"), b"original").unwrap();
+    let (batch, folder) = make_batch(
+        directory.path(),
+        &[("orig.txt", "final.txt", MoveKind::Free)],
+    );
+    let mut journal = LockedJournal::acquire(data.path()).unwrap().unwrap();
+    journal.publish(&batch).unwrap();
+    let close = r#"{"kind":"closed","report":{"lotId":"LOT_ID","batchStatus":"kept","incident":null,"rows":[{"originalName":"orig.txt","proposedName":"final.txt","currentName":"orig.txt","expectedName":"final.txt","status":"notAttempted","reason":null,"previewStatus":"ready"}]}}"#;
+    writeln!(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(data.path().join("batch.pending.jsonl"))
+            .unwrap(),
+        "{}",
+        close.replace("LOT_ID", &batch.lot_id),
+    )
+    .unwrap();
+
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.batch.version, 1);
+    let _guards = apply::protect_closed(&pending.batch, &pending.progress, &folder).unwrap();
+    journal.sync_pending().unwrap();
+    journal.remove().unwrap();
+    assert!(journal.load().unwrap().is_none());
+    assert_eq!(
+        fs::read(directory.path().join("orig.txt")).unwrap(),
+        b"original"
+    );
+}
+
+#[test]
 fn publishes_and_applies_a_cycle_and_case_change_without_replacing_entries() {
     let sandbox = tempfile::tempdir().unwrap();
     let directory = sandbox.path().join("archivos");
@@ -76,7 +164,7 @@ fn publishes_and_applies_a_cycle_and_case_change_without_replacing_entries() {
     let mut journal = LockedJournal::acquire(&data).unwrap().unwrap();
     assert!(LockedJournal::acquire(&data).unwrap().is_none());
     journal.publish(&batch).unwrap();
-    let report = apply::execute(&batch, &mut journal, &folder);
+    let report = apply::execute(&batch, &mut journal, &folder).report;
     assert_eq!(report.batch_status, BatchStatus::Applied, "{report:?}");
     assert_eq!(fs::read(directory.join("a.txt")).unwrap(), b"beta");
     assert_eq!(fs::read(directory.join("b.txt")).unwrap(), b"alfa");
@@ -103,7 +191,7 @@ fn occupied_later_destination_rolls_back_previous_changes_and_preserves_occupant
         .unwrap();
     journal.publish(&batch).unwrap();
     fs::write(dir.join("y.txt"), "tercero").unwrap();
-    let report = apply::execute(&batch, &mut journal, &folder);
+    let report = apply::execute(&batch, &mut journal, &folder).report;
     assert_eq!(report.batch_status, BatchStatus::Reverted, "{report:?}");
     assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"alfa");
     assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"beta");
@@ -171,7 +259,9 @@ fn interruption_between_move_and_result_releases_lock_and_preserves_ambiguous_en
     let mut pending = journal.load().unwrap().unwrap();
     let folder = NativeBatch::reopen(&pending.batch.folder).unwrap();
     assert_eq!(
-        apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder).batch_status,
+        apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder)
+            .report
+            .batch_status,
         BatchStatus::Pending
     );
     assert_eq!(fs::read(dir.join("x.txt")).unwrap(), b"alfa");
@@ -208,7 +298,7 @@ fn retrying_a_partial_reversal_skips_the_restored_file_and_keeps_the_occupant() 
     }
     fs::write(dir.join("b.txt"), "tercero").unwrap();
     let mut pending = journal.load().unwrap().unwrap();
-    let report = apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder);
+    let report = apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder).report;
     assert_eq!(report.batch_status, BatchStatus::Pending, "{report:?}");
     assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"tercero");
     assert_eq!(fs::read(dir.join("y.txt")).unwrap(), b"beta");
@@ -217,7 +307,7 @@ fn retrying_a_partial_reversal_skips_the_restored_file_and_keeps_the_occupant() 
     fs::rename(dir.join("b.txt"), dir.join("tercero.txt")).unwrap();
     let mut pending = journal.load().unwrap().unwrap();
     assert_eq!(pending.batch.lot_id, batch.lot_id);
-    let report = apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder);
+    let report = apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder).report;
     assert_eq!(report.batch_status, BatchStatus::Reverted, "{report:?}");
     assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"beta");
     assert_eq!(fs::read(dir.join("tercero.txt")).unwrap(), b"tercero");
@@ -301,7 +391,9 @@ fn a_missing_intent_or_an_unconfirmed_result_stops_further_moves() {
         during_result: false,
     };
     assert_eq!(
-        apply::execute(&batch, &mut failed, &folder).batch_status,
+        apply::execute(&batch, &mut failed, &folder)
+            .report
+            .batch_status,
         BatchStatus::Pending
     );
     assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"alfa");
@@ -312,7 +404,9 @@ fn a_missing_intent_or_an_unconfirmed_result_stops_further_moves() {
         during_result: true,
     };
     assert_eq!(
-        apply::execute(&batch, &mut failed, &folder).batch_status,
+        apply::execute(&batch, &mut failed, &folder)
+            .report
+            .batch_status,
         BatchStatus::Pending
     );
     assert_eq!(fs::read(dir.join("x.txt")).unwrap(), b"alfa");
@@ -320,7 +414,7 @@ fn a_missing_intent_or_an_unconfirmed_result_stops_further_moves() {
     assert!(!dir.join("y.txt").exists());
 
     let mut pending = journal.load().unwrap().unwrap();
-    let report = apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder);
+    let report = apply::revert(&pending.batch, &mut pending.progress, &mut journal, &folder).report;
     assert_eq!(report.batch_status, BatchStatus::Reverted, "{report:?}");
     assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"alfa");
     assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"beta");
@@ -348,7 +442,7 @@ fn measures_five_hundred_moves_with_the_native_journal() {
         .unwrap();
     let start = std::time::Instant::now();
     journal.publish(&batch).unwrap();
-    let finished = apply::execute(&batch, &mut journal, &folder);
+    let finished = apply::execute(&batch, &mut journal, &folder).report;
     let elapsed = start.elapsed();
     assert_eq!(
         finished.batch_status,

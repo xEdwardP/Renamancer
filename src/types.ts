@@ -73,16 +73,20 @@ export type BatchReport = {
 };
 
 export type RecoveryRequest = { lotId: string; observedPosition?: string; recoveryToken?: string };
+export type NoticeTone = 'success' | 'info' | 'warning' | 'error';
+export type ScreenNotice = { key: string; tone: NoticeTone; message: string };
 export type RecoveryState =
-  | { status: 'noPending' | 'busy' }
-  | { status: 'unreadable' | 'cleanupPending'; reason: string }
+  | { status: 'noPending'; closedReport: BatchReport | null }
+  | { status: 'busy' }
+  | { status: 'unreadable'; reason: string }
+  | { status: 'cleanupPending'; lotId: string; reason: string; report: BatchReport | null }
   | ({ status: 'pending'; report: BatchReport; canKeep: boolean; canRevert: boolean } & Required<RecoveryRequest>);
 
 export type BatchResponse =
   | { status: 'previewChanged'; preview: Revision & Preview }
   | { status: 'staleConfirmation' | 'busy' | 'rejected' }
   | { status: 'recoveryRequired' | 'recoveryChanged'; recovery: RecoveryState }
-  | { status: 'result'; report: BatchReport };
+  | { status: 'result'; report: BatchReport; cleanupIssue: string | null };
 
 export interface Api {
   pickFiles(): Promise<PickResult>;
